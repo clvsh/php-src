@@ -31,6 +31,7 @@
 /* }}} */
 
 struct php_serialize_data {
+	/* Maps php_serialize_ptr_to_key() of an object or reference to its index */
 	HashTable ht;
 	uint32_t n;
 	/* Write back the C: and E: payloads kept by php_var_unserialize() in
@@ -765,13 +766,28 @@ PHP_FUNCTION(var_export)
 
 static void php_var_serialize_intern(smart_str *buf, zval *struc, php_serialize_data_t var_hash, bool in_rcn_array, bool is_root);
 
+/* Addresses are multiples of the allocation size, so their low bits, which select
+ * the hash slot, are mostly equal. Mix in higher bits, in a way that can be undone. */
+static zend_always_inline zend_ulong php_serialize_ptr_to_key(const zend_refcounted *ptr)
+{
+	zend_ulong key = (uintptr_t) ptr >> ZEND_MM_ALIGNMENT_LOG2;
+	return key ^ (key >> 8);
+}
+
+static zend_always_inline zend_refcounted *php_serialize_key_to_ptr(zend_ulong key)
+{
+	for (uint32_t shift = 8; shift < SIZEOF_ZEND_LONG * 8; shift *= 2) {
+		key ^= key >> shift;
+	}
+	return (zend_refcounted *) ((uintptr_t) key << ZEND_MM_ALIGNMENT_LOG2);
+}
+
 /**
  * @param bool in_rcn_array Whether the element appears in a potentially nested array with RC > 1.
  */
 static inline zend_long php_add_var_hash(php_serialize_data_t data, zval *var, bool in_rcn_array) /* {{{ */
 {
 	zval *zv;
-	zend_ulong key;
 	bool is_ref = Z_ISREF_P(var);
 
 	data->n += 1;
@@ -794,12 +810,9 @@ static inline zend_long php_add_var_hash(php_serialize_data_t data, zval *var, b
 		var = Z_REFVAL_P(var);
 	}
 
-	/* Index for the variable is stored using the numeric value of the pointer to
-	 * the zend_refcounted struct */
-	key = (zend_ulong) (uintptr_t) Z_COUNTED_P(var);
-	zv = zend_hash_index_find(&data->ht, key);
+	zv = zend_hash_index_lookup(&data->ht, php_serialize_ptr_to_key(Z_COUNTED_P(var)));
 
-	if (zv) {
+	if (Z_TYPE_P(zv) != IS_NULL) {
 		/* References are only counted once, undo the data->n increment above */
 		if (is_ref && Z_LVAL_P(zv) != -1) {
 			data->n -= 1;
@@ -807,15 +820,11 @@ static inline zend_long php_add_var_hash(php_serialize_data_t data, zval *var, b
 
 		return Z_LVAL_P(zv);
 	} else {
-		zval zv_n;
-		ZVAL_LONG(&zv_n, data->n);
-		zend_hash_index_add_new(&data->ht, key, &zv_n);
+		ZVAL_LONG(zv, data->n);
 
-		/* Additionally to the index, we also store the variable, to ensure that it is
-		 * not destroyed during serialization and its pointer reused. The variable is
-		 * stored at the numeric value of the pointer + 1, which cannot be the location
-		 * of another zend_refcounted structure. */
-		zend_hash_index_add_new(&data->ht, key + 1, var);
+		/* Ensure that the variable is not destroyed during serialization and its pointer
+		 * reused. php_serialize_data_free() gets the pointer back from the key. */
+		ZEND_ASSERT(php_serialize_key_to_ptr(php_serialize_ptr_to_key(Z_COUNTED_P(var))) == Z_COUNTED_P(var));
 		Z_ADDREF_P(var);
 
 		return 0;
@@ -1296,7 +1305,7 @@ again:
 					} else {
 						/* Mark this value in the var_hash, to avoid creating references to it. */
 						zval *var_idx = zend_hash_index_find(&var_hash->ht,
-							(zend_ulong) (uintptr_t) Z_COUNTED_P(struc));
+							php_serialize_ptr_to_key(Z_COUNTED_P(struc)));
 						if (var_idx) {
 							ZVAL_LONG(var_idx, -1);
 						}
@@ -1430,7 +1439,7 @@ PHPAPI php_serialize_data_t php_var_serialize_init(void) {
 	/* fprintf(stderr, "SERIALIZE_INIT      == lock: %u, level: %u\n", BG(serialize_lock), BG(serialize).level); */
 	if (BG(serialize_lock) || !BG(serialize).level) {
 		d = emalloc(sizeof(struct php_serialize_data));
-		zend_hash_init(&d->ht, 16, NULL, ZVAL_PTR_DTOR, 0);
+		zend_hash_init(&d->ht, 8, NULL, NULL, 0);
 		d->n = 0;
 		d->incomplete_classes_only = false;
 		if (!BG(serialize_lock)) {
@@ -1448,15 +1457,25 @@ PHPAPI void php_var_serialize_set_incomplete_classes_only(php_serialize_data_t d
 	d->incomplete_classes_only = incomplete_classes_only;
 }
 
+static void php_serialize_data_free(php_serialize_data_t d)
+{
+	zend_ulong key;
+
+	ZEND_HASH_FOREACH_NUM_KEY(&d->ht, key) {
+		zend_refcounted *ptr = php_serialize_key_to_ptr(key);
+		GC_DTOR(ptr);
+	} ZEND_HASH_FOREACH_END();
+	zend_hash_destroy(&d->ht);
+	efree(d);
+}
+
 PHPAPI void php_var_serialize_destroy(php_serialize_data_t d) {
 	/* fprintf(stderr, "SERIALIZE_DESTROY   == lock: %u, level: %u\n", BG(serialize_lock), BG(serialize).level); */
 	if (BG(serialize_lock)) {
-		zend_hash_destroy(&d->ht);
-		efree(d);
+		php_serialize_data_free(d);
 	} else if (!--BG(serialize).level) {
 		BG(serialize).data = NULL;
-		zend_hash_destroy(&d->ht);
-		efree(d);
+		php_serialize_data_free(d);
 	}
 }
 
