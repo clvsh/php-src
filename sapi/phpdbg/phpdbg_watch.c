@@ -731,6 +731,7 @@ void phpdbg_watch_parent_ht(phpdbg_watch_element *element) {
 		if (!(res = phpdbg_btree_find(&PHPDBG_G(watch_HashTables), (zend_ulong) element->parent_container))) {
 			hti = emalloc(sizeof(*hti));
 			hti->ht = element->parent_container;
+			hti->data = hti->ht->arData;
 
 			zend_hash_init(&hti->watches, 0, NULL, ZVAL_PTR_DTOR, 0);
 			phpdbg_btree_insert(&PHPDBG_G(watch_HashTables), (zend_ulong) hti->ht, hti);
@@ -1280,6 +1281,32 @@ void phpdbg_reenable_memory_watches(void) {
 	zend_hash_clean(PHPDBG_G(watchlist_mem));
 }
 
+/* remove all linked watchpoints, they will be dissociated from their elements */
+static void phpdbg_remove_ht_watchpoints(phpdbg_watch_ht_info *hti) {
+	phpdbg_watch_element *element;
+
+	ZEND_HASH_MAP_FOREACH_PTR(&hti->watches, element) {
+		zend_ulong num = zend_hash_num_elements(&hti->watches);
+		phpdbg_remove_watchpoint(element->watch);
+		if (num == 1) { /* prevent access into freed memory */
+			break;
+		}
+	} ZEND_HASH_FOREACH_END();
+}
+
+/* The elements of a packed array can move without HT_GET_DATA_ADDR(ht) being efree()'d, see HT_PACKED_OFFSET(). */
+static void phpdbg_remove_moved_watchpoints(void) {
+	phpdbg_btree_position pos = phpdbg_btree_find_between(&PHPDBG_G(watch_HashTables), 0, ZEND_ULONG_MAX);
+	phpdbg_btree_result *res;
+
+	while ((res = phpdbg_btree_next(&pos))) {
+		phpdbg_watch_ht_info *hti = res->ptr;
+		if (hti->data != hti->ht->arData) {
+			phpdbg_remove_ht_watchpoints(hti);
+		}
+	}
+}
+
 int phpdbg_print_changed_zvals(void) {
 	int ret;
 	zend_ulong page;
@@ -1290,6 +1317,8 @@ int phpdbg_print_changed_zvals(void) {
 	if (zend_hash_num_elements(&PHPDBG_G(watch_elements)) == 0) {
 		return FAILURE;
 	}
+
+	phpdbg_remove_moved_watchpoints();
 
 	if (zend_hash_num_elements(PHPDBG_G(watchlist_mem)) > 0) {
 		/* we must not add elements to the hashtable while iterating over it (resize => read into freed memory) */
@@ -1337,17 +1366,7 @@ void phpdbg_watch_efree(void *ptr ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC) {
 			if (watch->type != WATCH_ON_HASHDATA) {
 				phpdbg_remove_watchpoint(watch);
 			} else {
-				/* remove all linked watchpoints, they will be dissociated from their elements */
-				phpdbg_watch_element *element;
-				phpdbg_watch_ht_info *hti = (phpdbg_watch_ht_info *) watch;
-
-				ZEND_HASH_MAP_FOREACH_PTR(&hti->watches, element) {
-					zend_ulong num = zend_hash_num_elements(&hti->watches);
-					phpdbg_remove_watchpoint(element->watch);
-					if (num == 1) { /* prevent access into freed memory */
-						break;
-					}
-				} ZEND_HASH_FOREACH_END();
+				phpdbg_remove_ht_watchpoints((phpdbg_watch_ht_info *) watch);
 			}
 		}
 

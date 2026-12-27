@@ -383,9 +383,91 @@ ZEND_ATTRIBUTE_NONNULL ZEND_API HashTable* ZEND_FASTCALL zend_new_pair(const zva
 	return ht;
 }
 
+/* Moves the elements to the start of the allocation, so that all free slots are behind them. */
+ZEND_ATTRIBUTE_NONNULL static void zend_hash_packed_reset_offset(HashTable *ht)
+{
+	uint32_t offset = HT_PACKED_OFFSET(ht);
+
+	ht->arPacked = memmove(ht->arPacked - offset, ht->arPacked, ht->nNumUsed * sizeof(zval));
+	ht->nTableMask = HT_MIN_MASK;
+	ht->nTableSize += offset;
+}
+
+/* The offset is part of nTableMask, and hash indexes are signed 32-bit integers. */
+#define ZEND_HASH_PACKED_MAX_OFFSET (HT_MAX_SIZE / 4)
+
+ZEND_ATTRIBUTE_NONNULL ZEND_API void ZEND_FASTCALL zend_hash_packed_shift(HashTable *ht)
+{
+	HT_ASSERT_RC1(ht);
+	ZEND_ASSERT(HT_IS_PACKED(ht) && HT_IS_WITHOUT_HOLES(ht) && !HT_HAS_ITERATORS(ht));
+	ZEND_ASSERT(ht->nNumUsed > 0);
+
+	if (ht->nNumUsed <= ZEND_HASH_PACKED_ALWAYS_MOVE) {
+		memmove(ht->arPacked, ht->arPacked + 1, (ht->nNumUsed - 1) * sizeof(zval));
+		ZVAL_UNDEF(ht->arPacked + ht->nNumUsed - 1);
+	} else {
+		if (UNEXPECTED(HT_PACKED_OFFSET(ht) == ZEND_HASH_PACKED_MAX_OFFSET)) {
+			zend_hash_packed_reset_offset(ht);
+		}
+		memset(ht->arPacked, 0xff, sizeof(zval)); /* HT_INVALID_IDX */
+		ht->arPacked++;
+		ht->nTableMask -= HT_PACKED_OFFSET_UNIT;
+		ht->nTableSize--;
+	}
+	ht->nNumUsed--;
+	ht->nNumOfElements = ht->nNumUsed;
+	ht->nNextFreeElement = ht->nNumUsed;
+	ht->nInternalPointer = 0;
+}
+
+ZEND_ATTRIBUTE_NONNULL ZEND_API void ZEND_FASTCALL zend_hash_packed_unshift(HashTable *ht, uint32_t count)
+{
+	uint32_t offset = HT_PACKED_OFFSET(ht);
+	uint32_t old_size = ht->nTableSize + offset;
+	uint32_t used = ht->nNumUsed + count;
+	uint32_t size = zend_hash_check_size(used, /* fallible */ false);
+
+	HT_ASSERT_RC1(ht);
+	ZEND_ASSERT(HT_IS_PACKED(ht) && HT_IS_WITHOUT_HOLES(ht) && !HT_HAS_ITERATORS(ht));
+	ZEND_ASSERT(ht->nNumUsed > ZEND_HASH_PACKED_ALWAYS_MOVE);
+
+	if (size == old_size && offset >= count) {
+		offset -= count;
+		ht->arPacked -= count;
+	} else {
+		char *old_data = HT_GET_DATA_ADDR(ht);
+		char *data = old_data;
+		zval *dst;
+
+		if (size != old_size) {
+			data = pemalloc(HT_PACKED_SIZE_EX(size, HT_MIN_MASK), GC_FLAGS(ht) & IS_ARRAY_PERSISTENT);
+		}
+		/* Leave half of the free slots in front for the next calls, and half for appending. */
+		offset = MIN((size - used) / 2, ZEND_HASH_PACKED_MAX_OFFSET);
+		dst = (zval *) (data + HT_HASH_SIZE(HT_MIN_MASK)) + offset;
+		memmove(dst + count, ht->arPacked, ht->nNumUsed * sizeof(zval));
+		memset(data, 0xff, (char *) dst - data); /* HT_INVALID_IDX */
+		if (data != old_data) {
+			pefree(old_data, GC_FLAGS(ht) & IS_ARRAY_PERSISTENT);
+		}
+		ht->arPacked = dst;
+	}
+	ht->nTableMask = HT_MIN_MASK - HT_PACKED_OFFSET_UNIT * offset;
+	ht->nTableSize = size - offset;
+	ht->nNumUsed = used;
+	ht->nNumOfElements = used;
+	ht->nNextFreeElement = used;
+	ht->nInternalPointer = 0;
+}
+
 ZEND_ATTRIBUTE_NONNULL ZEND_API zend_result ZEND_FASTCALL zend_hash_packed_fgrow(HashTable *ht, bool fallible)
 {
 	HT_ASSERT_RC1(ht);
+	if (UNEXPECTED(HT_PACKED_OFFSET(ht) != 0)) {
+		/* The table isn't full yet. */
+		zend_hash_packed_reset_offset(ht);
+		return SUCCESS;
+	}
 	if (ht->nTableSize >= HT_MAX_SIZE) {
 		zend_mm_delayed_error_or_panic(fallible, "Possible integer overflow in memory allocation (%u * %zu + %zu)", ht->nTableSize * 2, sizeof(Bucket), sizeof(Bucket));
 		return FAILURE;
@@ -461,7 +543,7 @@ ZEND_ATTRIBUTE_NONNULL ZEND_API zend_result ZEND_FASTCALL zend_hash_fconvert_pac
 	zval *src = ht->arPacked;
 	Bucket *dst;
 	uint32_t i;
-	uint32_t nSize = ht->nTableSize;
+	uint32_t nSize = ht->nTableSize + HT_PACKED_OFFSET(ht);
 
 	ZEND_ASSERT(HT_SIZE_TO_MASK(nSize) != 0);
 
@@ -472,7 +554,8 @@ ZEND_ATTRIBUTE_NONNULL ZEND_API zend_result ZEND_FASTCALL zend_hash_fconvert_pac
 		return FAILURE;
 	}
 	HT_FLAGS(ht) &= ~HASH_FLAG_PACKED;
-	ht->nTableMask = HT_SIZE_TO_MASK(ht->nTableSize);
+	ht->nTableSize = nSize;
+	ht->nTableMask = HT_SIZE_TO_MASK(nSize);
 	HT_SET_DATA_ADDR(ht, new_data);
 	dst = ht->arData;
 	for (i = 0; i < ht->nNumUsed; i++) {
@@ -537,6 +620,9 @@ ZEND_ATTRIBUTE_NONNULL static zend_always_inline zend_result ZEND_FASTCALL _zend
 	} else {
 		if (packed) {
 			ZEND_ASSERT(HT_IS_PACKED(ht));
+			if (nSize > ht->nTableSize && UNEXPECTED(HT_PACKED_OFFSET(ht) != 0)) {
+				zend_hash_packed_reset_offset(ht);
+			}
 			if (nSize > ht->nTableSize) {
 				uint32_t newTableSize = zend_hash_check_size(nSize, fallible);
 				if (ZEND_CONST_COND(fallible, true) && UNEXPECTED(!newTableSize)) {
@@ -1283,6 +1369,7 @@ ZEND_ATTRIBUTE_NONNULL_ARGS(1) static zend_always_inline zval *_zend_hash_index_
 	}
 
 	if (HT_IS_PACKED(ht)) {
+retry_packed:
 		if ((flag & (HASH_ADD_NEW|HASH_ADD_NEXT)) != (HASH_ADD_NEW|HASH_ADD_NEXT)
 		 && h < ht->nNumUsed) {
 			zv = ht->arPacked + h;
@@ -1333,6 +1420,10 @@ add_to_packed:
 			}
 
 			return zv;
+		} else if (UNEXPECTED(HT_PACKED_OFFSET(ht) != 0)) {
+			/* Use the free slots in front before growing or converting the table. */
+			zend_hash_packed_reset_offset(ht);
+			goto retry_packed;
 		} else if ((h >> 1) < ht->nTableSize &&
 		           (ht->nTableSize >> 1) < ht->nNumOfElements) {
 			zend_result status = zend_hash_packed_fgrow(ht, flag & HASH_FALLIBLE);
@@ -2718,7 +2809,7 @@ ZEND_ATTRIBUTE_NONNULL ZEND_API HashTable* ZEND_FASTCALL zend_array_dup(const Ha
 		target->nNumUsed = source->nNumUsed;
 		target->nNumOfElements = source->nNumOfElements;
 		target->nNextFreeElement = source->nNextFreeElement;
-		target->nTableSize = source->nTableSize;
+		target->nTableSize = source->nTableSize + HT_PACKED_OFFSET(source);
 		HT_SET_DATA_ADDR(target, emalloc(HT_PACKED_SIZE_EX(target->nTableSize, HT_MIN_MASK)));
 		target->nInternalPointer =
 			(source->nInternalPointer < source->nNumUsed) ?

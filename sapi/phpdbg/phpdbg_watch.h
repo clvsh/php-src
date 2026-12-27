@@ -106,6 +106,7 @@ typedef struct {
 	/* to watch rehashes (yes, this is not *perfect*, but good enough for everything in PHP...) */
 	phpdbg_watchpoint_t hash_watch; /* must be first element */
 	HashTable *ht;
+	void *data; /* ht->arData when the watches were created */
 	HashTable watches; /* contains phpdbg_watch_element */
 } phpdbg_watch_ht_info;
 

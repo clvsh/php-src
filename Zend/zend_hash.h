@@ -121,6 +121,17 @@ ZEND_ATTRIBUTE_NONNULL ZEND_API void ZEND_FASTCALL zend_hash_extend(HashTable *h
 ZEND_ATTRIBUTE_NONNULL ZEND_API void ZEND_FASTCALL zend_hash_discard(HashTable *ht, uint32_t nNumUsed);
 ZEND_ATTRIBUTE_NONNULL ZEND_API void ZEND_FASTCALL zend_hash_packed_grow(HashTable *ht);
 
+/* Up to this size, moving all elements is as fast as changing the offset, or faster. */
+#define ZEND_HASH_PACKED_ALWAYS_MOVE 64
+
+/* These need a packed array without holes and iterators. Both renumber the elements and reset the
+ * internal pointer, and usually don't have to move any element.
+ * zend_hash_packed_shift() drops the first slot. The caller must have taken its value.
+ * zend_hash_packed_unshift() adds count slots at the start, which the caller must fill. The array
+ * must have more than ZEND_HASH_PACKED_ALWAYS_MOVE elements. */
+ZEND_ATTRIBUTE_NONNULL ZEND_API void ZEND_FASTCALL zend_hash_packed_shift(HashTable *ht);
+ZEND_ATTRIBUTE_NONNULL ZEND_API void ZEND_FASTCALL zend_hash_packed_unshift(HashTable *ht, uint32_t count);
+
 ZEND_ATTRIBUTE_NONNULL ZEND_API zend_result ZEND_FASTCALL zend_hash_real_finit(HashTable *ht, bool packed, bool fallible);
 ZEND_ATTRIBUTE_NONNULL ZEND_API zend_result ZEND_FASTCALL zend_hash_real_finit_packed(HashTable *ht, bool fallible);
 ZEND_ATTRIBUTE_NONNULL ZEND_API zend_result ZEND_FASTCALL zend_hash_real_finit_mixed(HashTable *ht, bool fallible);

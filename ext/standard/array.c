@@ -3609,7 +3609,12 @@ PHP_FUNCTION(array_shift)
 	}
 
 	/* re-index like it did before */
-	if (HT_IS_PACKED(Z_ARRVAL_P(stack))) {
+	if (HT_IS_PACKED(Z_ARRVAL_P(stack))
+	 && HT_IS_WITHOUT_HOLES(Z_ARRVAL_P(stack))
+	 && EXPECTED(!HT_HAS_ITERATORS(Z_ARRVAL_P(stack)))) {
+		RETVAL_COPY_VALUE(Z_ARRVAL_P(stack)->arPacked);
+		zend_hash_packed_shift(Z_ARRVAL_P(stack));
+	} else if (HT_IS_PACKED(Z_ARRVAL_P(stack))) {
 		uint32_t k = 0;
 
 		/* Get the first value and copy it into the return value */
@@ -3725,6 +3730,18 @@ PHP_FUNCTION(array_unshift)
 		Z_PARAM_ARRAY_EX(stack, 0, 1)
 		Z_PARAM_VARIADIC('+', args, argc)
 	ZEND_PARSE_PARAMETERS_END();
+
+	if (zend_hash_num_elements(Z_ARRVAL_P(stack)) > ZEND_HASH_PACKED_ALWAYS_MOVE
+	 && HT_IS_PACKED(Z_ARRVAL_P(stack))
+	 && HT_IS_WITHOUT_HOLES(Z_ARRVAL_P(stack))
+	 && EXPECTED(!HT_HAS_ITERATORS(Z_ARRVAL_P(stack)))
+	 && EXPECTED(argc <= HT_MAX_SIZE - zend_hash_num_elements(Z_ARRVAL_P(stack)))) {
+		zend_hash_packed_unshift(Z_ARRVAL_P(stack), argc);
+		for (uint32_t i = 0; i < argc; i++) {
+			ZVAL_COPY(&Z_ARRVAL_P(stack)->arPacked[i], &args[i]);
+		}
+		RETURN_LONG(zend_hash_num_elements(Z_ARRVAL_P(stack)));
+	}
 
 	zend_hash_init(&new_hash, zend_hash_num_elements(Z_ARRVAL_P(stack)) + argc, NULL, ZVAL_PTR_DTOR, 0);
 

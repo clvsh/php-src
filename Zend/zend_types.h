@@ -430,6 +430,8 @@ struct _zend_array {
  *                 | ...                         |                   | ...                         |
  *                 | Bucket[ht->nTableSize-1]    |                   | ZVAL[ht->nTableSize-1]      |
  *                 +=============================+                   +=============================+
+ *
+ * A packed array can have free slots in front of ZVAL[0], see HT_PACKED_OFFSET().
  */
 
 #define HT_INVALID_IDX ((uint32_t) -1)
@@ -588,6 +590,16 @@ static zend_always_inline Bucket *HT_HASH_TO_BUCKET(HashTable *ht, uint32_t idx)
 	} while (0)
 #define HT_GET_DATA_ADDR(ht) \
 	((char*)((ht)->arData) - HT_HASH_SIZE((ht)->nTableMask))
+
+/* array_shift() and array_unshift() can leave free slots in front of the first element of a packed
+ * array. These slots are filled with HT_INVALID_IDX and belong to the hash part, so that lookups of
+ * string keys, HT_GET_DATA_ADDR() and the HT_PACKED_*SIZE() macros don't need to know about them.
+ * nTableSize only counts the slots starting at arPacked. Together with the offset it is a power of two. */
+#define HT_PACKED_OFFSET_UNIT ((uint32_t) (sizeof(zval) / sizeof(uint32_t)))
+
+static zend_always_inline uint32_t HT_PACKED_OFFSET(const HashTable *ht) {
+	return (HT_MIN_MASK - ht->nTableMask) / HT_PACKED_OFFSET_UNIT;
+}
 
 typedef uint32_t HashPosition;
 
