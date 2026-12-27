@@ -3770,49 +3770,159 @@ PHP_FUNCTION(strrev)
 }
 /* }}} */
 
-/* {{{ php_similar_str */
-static void php_similar_str(const char *txt1, size_t len1, const char *txt2, size_t len2, size_t *pos1, size_t *pos2, size_t *max, size_t *count)
+/* similar_text() needs the longest common substring of two strings again and again. Two things make this
+ * fast: only substrings longer than the best one so far are searched for, and a filter tells which
+ * sequences of 2, 4, 8 or 16 bytes occur in the second string. */
+#define PHP_SIMILAR_FILTER_BITS 15
+#define PHP_SIMILAR_FILTER_BITS_SHORT 11
+#define PHP_SIMILAR_FILTER_MIN_LEN 16
+#define PHP_SIMILAR_FILTER_MAX_SEQ 16
+
+/* {{{ php_similar_hash
+ * Returns the filter bit for the seq bytes at s. */
+static zend_always_inline uint32_t php_similar_hash(const char *s, size_t seq, uint32_t bits)
+{
+	uint64_t h;
+
+	if (seq == 2) {
+		uint16_t v;
+		memcpy(&v, s, sizeof(v));
+		h = v;
+	} else if (seq == 4) {
+		uint32_t v;
+		memcpy(&v, s, sizeof(v));
+		h = v;
+	} else {
+		memcpy(&h, s, sizeof(h));
+		if (seq == 16) {
+			uint64_t v;
+			memcpy(&v, s + sizeof(h), sizeof(v));
+			h ^= v * UINT64_C(0xff51afd7ed558ccd);
+			h ^= h >> 32;
+		}
+	}
+	return (uint32_t) ((h * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - bits));
+}
+/* }}} */
+
+/* {{{ php_similar_str
+ * Finds the longest common substring. If there are several, the first one in txt1 counts, and of that the
+ * first occurrence in txt2. */
+static void php_similar_str(const char *txt1, size_t len1, const char *txt2, size_t len2, size_t *pos1, size_t *pos2, size_t *max, size_t *count, uint64_t *filter)
 {
 	const char *p, *q;
-	const char *end1 = (char *) txt1 + len1;
-	const char *end2 = (char *) txt2 + len2;
+	const char *end1 = txt1 + len1;
+	const char *end2 = txt2 + len2;
+	const char *checked = txt1; /* All sequences that start between p and here are in the filter. */
+	uint32_t bits = len2 < 256 ? PHP_SIMILAR_FILTER_BITS_SHORT : PHP_SIMILAR_FILTER_BITS;
+	size_t seq = 1;
 	size_t l;
 
 	*max = 0;
 	*count = 0;
-	for (p = (char *) txt1; p < end1; p++) {
-		for (q = (char *) txt2; q < end2; q++) {
-			for (l = 0; (p + l < end1) && (q + l < end2) && (p[l] == q[l]); l++);
-			if (l > *max) {
-				*max = l;
-				*count += 1;
-				*pos1 = p - txt1;
-				*pos2 = q - txt2;
-				if (l == MIN(len1, len2)) {
-					return;
+	for (p = txt1; (size_t) (end1 - p) > *max; p++) {
+		if (len2 < PHP_SIMILAR_FILTER_MIN_LEN) {
+			for (q = txt2; (size_t) (end2 - q) > *max; q++) {
+				if (p[*max] != q[*max]) {
+					continue;
+				}
+				for (l = 0; (p + l < end1) && (q + l < end2) && (p[l] == q[l]); l++);
+				if (l > *max) {
+					*max = l;
+					*count += 1;
+					*pos1 = p - txt1;
+					*pos2 = q - txt2;
+					if (l == MIN(len1, len2)) {
+						return;
+					}
+					if (p + l == end1) {
+						break;
+					}
 				}
 			}
+			continue;
+		}
+
+		if (*max) {
+			/* The longer the sequences, the more the filter can rule out. */
+			if (seq < PHP_SIMILAR_FILTER_MAX_SEQ && *max + 1 >= seq * 2) {
+				do {
+					seq *= 2;
+				} while (seq < PHP_SIMILAR_FILTER_MAX_SEQ && *max + 1 >= seq * 2);
+				memset(filter, 0, ((size_t) 1 << bits) / 8);
+				for (q = txt2; q + seq <= end2; q++) {
+					uint32_t h = php_similar_hash(q, seq, bits);
+					filter[h / 64] |= UINT64_C(1) << (h % 64);
+				}
+				checked = p;
+			}
+
+			/* If txt2 lacks any sequence of the next *max + 1 bytes, no longer match starts at p, nor
+			 * anywhere up to that sequence. */
+			const char *first = MAX(p, checked);
+			const char *end = p + *max + 1 - seq + 1;
+			size_t n = end - first;
+			while (n) {
+				uint32_t h = php_similar_hash(first + n - 1, seq, bits);
+				if (!(filter[h / 64] & (UINT64_C(1) << (h % 64)))) {
+					break;
+				}
+				n--;
+			}
+			checked = end;
+			if (n) {
+				p = first + n - 1;
+				continue;
+			}
+		}
+
+		q = txt2;
+		while ((size_t) (end2 - q) > *max && (q = php_memnstr(q, p, *max + 1, end2))) {
+			for (l = *max + 1; (p + l < end1) && (q + l < end2) && (p[l] == q[l]); l++);
+			*max = l;
+			*count += 1;
+			*pos1 = p - txt1;
+			*pos2 = q - txt2;
+			if (l == MIN(len1, len2)) {
+				return;
+			}
+			if (p + l == end1) {
+				break;
+			}
+			q++;
 		}
 	}
 }
 /* }}} */
 
-/* {{{ php_similar_char */
-static size_t php_similar_char(const char *txt1, size_t len1, const char *txt2, size_t len2)
+/* {{{ php_similar_char
+ * Only the part to the left of a match needs recursion. All its matches are shorter than this one, so the
+ * depth is at most about the square root of twice the length. */
+static size_t php_similar_char(const char *txt1, size_t len1, const char *txt2, size_t len2, uint64_t *filter)
 {
-	size_t sum;
-	size_t pos1 = 0, pos2 = 0, max, count;
+	size_t sum = 0;
 
-	php_similar_str(txt1, len1, txt2, len2, &pos1, &pos2, &max, &count);
-	if ((sum = max)) {
+	while (true) {
+		size_t pos1 = 0, pos2 = 0, max, count;
+
+		php_similar_str(txt1, len1, txt2, len2, &pos1, &pos2, &max, &count, filter);
+		if (!max) {
+			break;
+		}
+		sum += max;
 		if (pos1 && pos2 && count > 1) {
 			sum += php_similar_char(txt1, pos1,
-									txt2, pos2);
+									txt2, pos2, filter);
 		}
-		if ((pos1 + max < len1) && (pos2 + max < len2)) {
-			sum += php_similar_char(txt1 + pos1 + max, len1 - pos1 - max,
-									txt2 + pos2 + max, len2 - pos2 - max);
+		pos1 += max;
+		pos2 += max;
+		if (pos1 >= len1 || pos2 >= len2) {
+			break;
 		}
+		txt1 += pos1;
+		len1 -= pos1;
+		txt2 += pos2;
+		len2 -= pos2;
 	}
 
 	return sum;
@@ -3826,6 +3936,7 @@ PHP_FUNCTION(similar_text)
 	zval *percent = NULL;
 	bool compute_percentage = ZEND_NUM_ARGS() >= 3;
 	size_t sim;
+	uint64_t filter[(1 << PHP_SIMILAR_FILTER_BITS) / 64];
 
 	ZEND_PARSE_PARAMETERS_START(2, 3)
 		Z_PARAM_STR(t1)
@@ -3842,7 +3953,7 @@ PHP_FUNCTION(similar_text)
 		RETURN_LONG(0);
 	}
 
-	sim = php_similar_char(ZSTR_VAL(t1), ZSTR_LEN(t1), ZSTR_VAL(t2), ZSTR_LEN(t2));
+	sim = php_similar_char(ZSTR_VAL(t1), ZSTR_LEN(t1), ZSTR_VAL(t2), ZSTR_LEN(t2), filter);
 
 	if (compute_percentage) {
 		ZEND_TRY_ASSIGN_REF_DOUBLE(percent, sim * 200.0 / (ZSTR_LEN(t1) + ZSTR_LEN(t2)));
