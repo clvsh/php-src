@@ -16,6 +16,7 @@
 #define LOCALE_LOCALE_H
 
 #include <php.h>
+#include "php_intl.h"
 
 #define OPTION_DEFAULT NULL
 #define LOC_LANG_TAG "language"
@@ -31,5 +32,9 @@
 #define LOC_COMPOSE_ADD_KEYWORDS 1
 
 #define LOCALE_INI_NAME "intl.default_locale"
+
+BEGIN_EXTERN_C()
+void locale_free_accept_language_matcher(zend_intl_globals *globals);
+END_EXTERN_C()
 
 #endif // LOCALE_LOCALE_H
