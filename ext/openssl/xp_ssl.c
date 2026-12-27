@@ -3086,6 +3086,23 @@ static int php_openssl_do_handshake(php_stream *stream, php_openssl_netstream_da
 		: SSL_accept(sslsock->ssl_handle);
 }
 
+/* In TLS 1.3 the client ends the handshake with a small message and can send its request right after
+ * it. Nagle's algorithm would hold the request back until the server has acknowledged that message,
+ * which takes a whole round trip. */
+static void php_openssl_set_client_nodelay(php_stream *stream, php_openssl_netstream_data_t *sslsock) /* {{{ */
+{
+#ifdef TCP_NODELAY
+	const zval *val = PHP_STREAM_CONTEXT(stream)
+		? php_stream_context_get_option(PHP_STREAM_CONTEXT(stream), "socket", "tcp_nodelay") : NULL;
+
+	if (val == NULL || zend_is_true(val)) {
+		int nodelay = 1;
+		setsockopt(sslsock->s.socket, IPPROTO_TCP, TCP_NODELAY, (char *) &nodelay, sizeof(nodelay));
+	}
+#endif
+}
+/* }}} */
+
 static int php_openssl_enable_crypto(php_stream *stream,
 		php_openssl_netstream_data_t *sslsock,
 		php_stream_xport_crypto_param *cparam) /* {{{ */
@@ -3115,6 +3132,7 @@ static int php_openssl_enable_crypto(php_stream *stream,
 #ifdef HAVE_TLS_SNI
 				php_openssl_enable_client_sni(stream, sslsock);
 #endif
+				php_openssl_set_client_nodelay(stream, sslsock);
 				SSL_set_connect_state(sslsock->ssl_handle);
 #ifdef HAVE_TLS13
 				/* Only send early data if the resumed session allows it */
