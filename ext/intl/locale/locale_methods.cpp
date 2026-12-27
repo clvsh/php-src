@@ -17,6 +17,7 @@
 #endif
 
 #include <memory>
+#include <utility>
 
 #include <unicode/ustring.h>
 #include <unicode/udata.h>
@@ -24,6 +25,9 @@
 #include <unicode/ures.h>
 #include <unicode/uenum.h>
 #include <unicode/locid.h>
+#if U_ICU_VERSION_MAJOR_NUM >= 67
+#include <unicode/localematcher.h>
+#endif
 
 #include "php_intl.h"
 #include "locale.h"
@@ -1909,6 +1913,76 @@ PHP_INTL_FUNCTION_WITH_ERROR_RESET(locale_lookup)
 }
 /* }}} */
 
+#if U_ICU_VERSION_MAJOR_NUM >= 67
+/* Since ICU 67, uloc_acceptLanguageFromHTTP() builds a LocaleMatcher from the given locales on each call. For the list
+ * of all ICU locales, that takes far longer than the match itself. The list never changes, so its matcher is kept. */
+struct _php_intl_accept_language_matcher {
+	icu::LocaleMatcher matcher;
+	icu::Locale first_locale;
+};
+
+static const _php_intl_accept_language_matcher *get_accept_language_matcher()
+{
+	if (INTL_G(accept_language_matcher)) {
+		return INTL_G(accept_language_matcher);
+	}
+
+	UErrorCode status = U_ZERO_ERROR;
+	UEnumeration *available = ures_openAvailableLocales(nullptr, &status);
+	icu::LocaleMatcher::Builder builder;
+	icu::Locale first_locale;
+	bool empty = true;
+	const char *name;
+
+	while ((name = uenum_next(available, nullptr, &status)) != nullptr) {
+		icu::Locale locale(name);
+		if (locale.isBogus()) {
+			status = U_ILLEGAL_ARGUMENT_ERROR;
+			break;
+		}
+		if (empty) {
+			first_locale = locale;
+			empty = false;
+		}
+		builder.addSupportedLocale(locale);
+	}
+	uenum_close(available);
+
+	icu::LocaleMatcher matcher = builder.build(status);
+	if (empty || U_FAILURE(status)) {
+		return nullptr;
+	}
+
+	INTL_G(accept_language_matcher) = new _php_intl_accept_language_matcher{std::move(matcher), first_locale};
+	return INTL_G(accept_language_matcher);
+}
+
+/* Returns the best of all ICU locales, or nullptr if this can only be decided by uloc_acceptLanguageFromHTTP() */
+static const char *accept_language_from_icu_locales(const char *http_accept)
+{
+	const _php_intl_accept_language_matcher *cached = get_accept_language_matcher();
+	if (!cached) {
+		return nullptr;
+	}
+
+	UErrorCode status = U_ZERO_ERROR;
+	const icu::Locale *best = cached->matcher.getBestMatchForListString(http_accept, status);
+	/* The first locale is also the matcher's default, which it returns if nothing matches */
+	if (U_FAILURE(status) || !best || *best == cached->first_locale || strlen(best->getName()) > INTL_MAX_LOCALE_LEN) {
+		return nullptr;
+	}
+	return best->getName();
+}
+#endif
+
+U_CFUNC void locale_free_accept_language_matcher(zend_intl_globals *globals)
+{
+#if U_ICU_VERSION_MAJOR_NUM >= 67
+	delete globals->accept_language_matcher;
+	globals->accept_language_matcher = nullptr;
+#endif
+}
+
 /* {{{ Tries to find out best available locale based on HTTP "Accept-Language" header */
 PHP_INTL_FUNCTION_WITH_ERROR_RESET(locale_accept_from_http)
 {
@@ -1983,6 +2057,15 @@ PHP_INTL_FUNCTION_WITH_ERROR_RESET(locale_accept_from_http)
 			}
 		} while(end != nullptr);
 	}
+
+#if U_ICU_VERSION_MAJOR_NUM >= 67
+	if (!available_list) {
+		const char *best = accept_language_from_icu_locales(http_accept);
+		if (best) {
+			RETURN_STRING(best);
+		}
+	}
+#endif
 
 	if (available_list) {
 		available = uenum_openCharStringsEnumeration(available_list.get(), available_count, &status);
