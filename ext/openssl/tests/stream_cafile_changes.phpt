@@ -5,6 +5,7 @@ openssl
 --SKIPIF--
 <?php
 if (!function_exists("proc_open")) die("skip no proc_open");
+if (PHP_OS_FAMILY === 'Windows') die("skip parsed CA files are not cached on Windows");
 ?>
 --FILE--
 <?php
