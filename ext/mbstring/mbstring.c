@@ -3150,10 +3150,23 @@ typedef enum {
 	MB_BOTH_TRIM = 3
 } mb_trim_mode;
 
+/* Characters which are trimmed if the $characters argument is not given */
+static zend_always_inline bool is_default_trim_wchar(uint32_t w)
+{
+	if (w < 0x80) {
+		return w == 0x20 || (w >= 0x09 && w <= 0x0D) || w == 0x00;
+	}
+	return w == 0x85 || w == 0xA0 || w == 0x1680 || w == 0x180E || (w >= 0x2000 && w <= 0x200A)
+		|| w == 0x2028 || w == 0x2029 || w == 0x202F || w == 0x205F || w == 0x3000;
+}
+
+/* Without `ht` and `default_chars`, the default characters are used */
 static bool is_trim_wchar(uint32_t w, const HashTable *ht, const uint32_t *default_chars, size_t default_chars_length)
 {
 	if (ht) {
 		return zend_hash_index_exists(ht, w);
+	} else if (!default_chars) {
+		return is_default_trim_wchar(w);
 	} else {
 		for (size_t i = 0; i < default_chars_length; i++) {
 			if (w == default_chars[i]) {
@@ -3204,29 +3217,60 @@ static zend_string* trim_each_wchar(zend_string *str, const HashTable *what_ht, 
 	return mb_get_substr(str, left, total_len - (right + left), enc);
 }
 
+/* If a default trim character starts at `p`, returns its length in bytes, otherwise 0. The string must be valid UTF-8. */
+static zend_always_inline size_t default_trim_char_len_utf8(const unsigned char *p)
+{
+	if (p[0] < 0x80) {
+		return is_default_trim_wchar(p[0]) ? 1 : 0;
+	} else if (p[0] < 0xE0) {
+		return is_default_trim_wchar(((p[0] & 0x1F) << 6) | (p[1] & 0x3F)) ? 2 : 0;
+	} else if (p[0] < 0xF0) {
+		return is_default_trim_wchar(((p[0] & 0xF) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F)) ? 3 : 0;
+	}
+	return 0;
+}
+
+/* `str` must be valid UTF-8. Then only the characters at its ends need to be decoded. */
+static zend_string* mb_trim_default_chars_utf8(zend_string *str, mb_trim_mode mode)
+{
+	const unsigned char *start = (const unsigned char*)ZSTR_VAL(str);
+	const unsigned char *end = start + ZSTR_LEN(str);
+
+	if (mode & MB_LTRIM) {
+		size_t char_len;
+		while (start < end && (char_len = default_trim_char_len_utf8(start))) {
+			start += char_len;
+		}
+	}
+	if (mode & MB_RTRIM) {
+		while (start < end) {
+			const unsigned char *last = end - 1;
+			while ((*last & 0xC0) == 0x80) {
+				last--;
+			}
+			if (!default_trim_char_len_utf8(last)) {
+				break;
+			}
+			end = last;
+		}
+	}
+
+	if ((size_t)(end - start) == ZSTR_LEN(str)) {
+		return zend_string_copy(str);
+	}
+	zend_string *result = zend_string_init_fast((const char*)start, end - start);
+	if (!ZSTR_IS_INTERNED(result)) {
+		GC_ADD_FLAGS(result, IS_STR_VALID_UTF8);
+	}
+	return result;
+}
+
 static zend_string* mb_trim_default_chars(zend_string *str, mb_trim_mode mode, const mbfl_encoding *enc)
 {
-	const uint32_t trim_default_chars[] = {
-		0x20, 0x0C, 0x0A, 0x0D, 0x09, 0x0B, 0x00, 0xA0, 0x1680,
-		0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
-		0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
-		0x85, 0x180E
-	};
-	size_t trim_default_chars_length = sizeof(trim_default_chars) / sizeof(uint32_t);
-
-	HashTable what_ht;
-	zval val;
-	ZVAL_TRUE(&val);
-
-	zend_hash_init(&what_ht, trim_default_chars_length, NULL, NULL, false);
-
-	for (size_t i = 0; i < trim_default_chars_length; i++) {
-		zend_hash_index_add_new(&what_ht, trim_default_chars[i], &val);
+	if (enc == &mbfl_encoding_utf8 && mb_check_str_encoding(str, enc)) {
+		return mb_trim_default_chars_utf8(str, mode);
 	}
-	zend_string* retval = trim_each_wchar(str, &what_ht, NULL, 0, mode, enc);
-	zend_hash_destroy(&what_ht);
-
-	return retval;
+	return trim_each_wchar(str, NULL, NULL, 0, mode, enc);
 }
 
 static zend_string* mb_trim_what_chars(zend_string *str, zend_string *what, mb_trim_mode mode, const mbfl_encoding *enc)
