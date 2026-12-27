@@ -7,6 +7,9 @@
 #include <unistd.h>
 #include <stdlib.h>
 
+#include "php.h"
+#include "php_network.h"
+
 #include "fpm.h"
 #include "fpm_clock.h"
 #include "fpm_children.h"
@@ -511,10 +514,62 @@ void fpm_pctl_perform_idle_server_maintenance_heartbeat(struct fpm_event_s *ev, 
 }
 /* }}} */
 
+static void fpm_pctl_ondemand_recheck(struct fpm_event_s *ev, short which, void *arg);
+
+static void fpm_pctl_ondemand_recheck_in(struct fpm_worker_pool_s *wp, int delay) /* {{{ */
+{
+	if (wp->ondemand_recheck_delay && wp->ondemand_recheck_delay <= delay) {
+		return; /* already scheduled, and not later than that */
+	}
+
+	fpm_event_set_timer(&wp->ondemand_recheck_event, 0, fpm_pctl_ondemand_recheck, wp);
+	if (fpm_event_add(&wp->ondemand_recheck_event, delay) == 0) {
+		wp->ondemand_recheck_delay = delay;
+	}
+}
+/* }}} */
+
+/* The listening socket is edge-triggered: connections that arrive together give a single event,
+ * and an idle child takes only one of them. So look again after an event, until none is waiting. */
+static void fpm_pctl_ondemand_recheck(struct fpm_event_s *ev, short which, void *arg) /* {{{ */
+{
+	struct fpm_worker_pool_s *wp = (struct fpm_worker_pool_s *)arg;
+	struct fpm_child_s *child;
+	int delay = wp->ondemand_recheck_delay;
+
+	if (fpm_globals.parent_pid != getpid()) {
+		return;
+	}
+
+	wp->ondemand_recheck_delay = 0;
+
+	/* Look for a child that is idle or still starting before looking at the socket: all others have
+	 * already accepted their connection, so one that is waiting after that needs another child. */
+	for (child = wp->children; child; child = child->next) {
+		struct fpm_scoreboard_proc_s *proc = fpm_scoreboard_proc_get_from_child(child);
+
+		if (proc && proc->request_stage <= FPM_REQUEST_ACCEPTING) {
+			break;
+		}
+	}
+
+	if (!fpm_pctl_can_spawn_children() || php_pollfd_for_ms(wp->listening_socket, POLLIN, 0) != POLLIN) {
+		return;
+	}
+
+	if (child) {
+		fpm_pctl_ondemand_recheck_in(wp, MIN(delay * 2, FPM_ONDEMAND_RECHECK_MAX));
+	} else {
+		fpm_pctl_on_socket_accept(ev, which, wp);
+	}
+}
+/* }}} */
+
 void fpm_pctl_on_socket_accept(struct fpm_event_s *ev, short which, void *arg) /* {{{ */
 {
 	struct fpm_worker_pool_s *wp = (struct fpm_worker_pool_s *)arg;
 	struct fpm_child_s *child;
+	int running_children = wp->running_children;
 
 
 	if (fpm_globals.parent_pid != getpid()) {
@@ -540,6 +595,7 @@ void fpm_pctl_on_socket_accept(struct fpm_event_s *ev, short which, void *arg) /
 	for (child = wp->children; child; child = child->next) {
 		/* if there is at least on idle child, it will handle the connection, stop here */
 		if (fpm_request_is_idle(child)) {
+			fpm_pctl_ondemand_recheck_in(wp, FPM_ONDEMAND_RECHECK_MIN);
 			return;
 		}
 	}
@@ -549,6 +605,9 @@ void fpm_pctl_on_socket_accept(struct fpm_event_s *ev, short which, void *arg) /
 	if (fpm_globals.is_child) {
 		return;
 	}
+
+	/* take it slowly if no child could be started (process.max is reached or fork() failed) */
+	fpm_pctl_ondemand_recheck_in(wp, wp->running_children > running_children ? FPM_ONDEMAND_RECHECK_MIN : FPM_ONDEMAND_RECHECK_MAX);
 
 	zlog(ZLOG_DEBUG, "[pool %s] got accept without idle child available .... I forked", wp->config->name);
 }

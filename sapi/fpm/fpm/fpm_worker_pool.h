@@ -6,6 +6,7 @@
 #include <sys/types.h>
 
 #include "fpm_conf.h"
+#include "fpm_events.h"
 #include "fpm_shm.h"
 
 struct fpm_worker_pool_s;
@@ -47,6 +48,8 @@ struct fpm_worker_pool_s {
 	/* for ondemand PM */
 	struct fpm_event_s *ondemand_event;
 	int socket_event_set;
+	struct fpm_event_s ondemand_recheck_event;
+	int ondemand_recheck_delay;							/* in ms, 0 if not scheduled */
 
 #ifdef HAVE_FPM_ACL
 	void *socket_acl;

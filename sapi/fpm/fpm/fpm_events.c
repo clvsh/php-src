@@ -408,8 +408,11 @@ void fpm_event_loop(int err) /* {{{ */
 		}
 
 		/* 1s timeout if none has been set */
-		if (!timerisset(&ms) || timercmp(&ms, &now, <) || timercmp(&ms, &now, ==)) {
+		if (!timerisset(&ms)) {
 			timeout = 1000;
+		} else if (!timercmp(&ms, &now, >)) {
+			/* a timer has expired since the timers were last triggered */
+			timeout = 0;
 		} else {
 			timersub(&ms, &now, &tmp);
 			timeout = (tmp.tv_sec * 1000) + (tmp.tv_usec / 1000) + 1;

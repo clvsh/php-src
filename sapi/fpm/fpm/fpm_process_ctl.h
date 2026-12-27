@@ -9,6 +9,10 @@
 #define FPM_IDLE_SERVER_MAINTENANCE_HEARTBEAT (1000)
 /* a minimum of 130ms heartbeat for pctl */
 #define FPM_PCTL_MIN_HEARTBEAT (130)
+/* time (in ms) until an ondemand pool is checked again for waiting connections,
+ * it is doubled as long as an idle or starting child is expected to take them */
+#define FPM_ONDEMAND_RECHECK_MIN (1)
+#define FPM_ONDEMAND_RECHECK_MAX (1000)
 
 
 struct fpm_child_s;
