@@ -4,6 +4,7 @@
 #include "gd_errors.h"
 #include "gd_intern.h"
 #include "gdhelpers.h"
+#include <float.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -3426,6 +3427,176 @@ gdImageCopyRotated(gdImagePtr dst, gdImagePtr src, double dstX, double dstY, int
    arithmetic. The routine below is shamelessly, gloriously
    floating point. TBB */
 #define floor2(exp) ((long)exp)
+
+/* Where float values may keep extra bits, as with the x87 FPU, any change of the code can change the
+   last rounding. Such builds keep the old loop in gdImageCopyResampled(), so that the results stay the
+   same. */
+#if FLT_EVAL_METHOD == 0
+/* The source pixels that one destination coordinate covers on one axis. The first and the last one
+   may be covered in part, all others have a weight of 1. */
+typedef struct {
+    int start, count;
+    float first_weight, last_weight;
+} gdResampleSpan;
+
+static void gdResampleGetSpan(gdResampleSpan *span, int pos, int srcSize, int dstSize)
+{
+    float s1 = ((float)pos) * (float)srcSize / (float)dstSize;
+    float s2 = ((float)(pos + 1)) * (float)srcSize / (float)dstSize;
+    float s = s1;
+
+    span->count = 0;
+    do {
+        float portion;
+        if (floorf(s) == floorf(s1)) {
+            portion = 1.0 - (s - floorf(s));
+            if (portion > s2 - s1) {
+                portion = s2 - s1;
+            }
+            s = floorf(s);
+        } else if (s == floorf(s2)) {
+            portion = s2 - floorf(s2);
+        } else {
+            portion = 1.0;
+        }
+        if (span->count == 0) {
+            span->start = (int)s;
+            span->first_weight = portion;
+        }
+        span->last_weight = portion;
+        span->count++;
+        s += 1.0f;
+    } while (s < s2);
+}
+
+static inline float gdResampleWeight(const gdResampleSpan *span, int i)
+{
+    if (i == 0) {
+        return span->first_weight;
+    }
+    return i == span->count - 1 ? span->last_weight : 1.0f;
+}
+
+/* Whether all source pixels of the span, moved by offset, lie within min..max. */
+static int gdResampleSpanInside(const gdResampleSpan *span, int offset, int min, int max)
+{
+    const int64_t start = (int64_t)offset + span->start;
+    return start >= min && start + span->count - 1 <= max;
+}
+
+typedef struct {
+    float red, green, blue, alpha;
+    float alpha_sum, contrib_sum;
+} gdResampleSum;
+
+static inline void gdResampleAdd(gdResampleSum *sum, int p, float pcontribution)
+{
+    float alpha_factor = gdAlphaMax * pcontribution;
+    if (gdTrueColorGetAlpha(p) != gdAlphaOpaque) {
+        alpha_factor = (gdAlphaMax - gdTrueColorGetAlpha(p)) * pcontribution;
+        sum->alpha += gdTrueColorGetAlpha(p) * pcontribution;
+    }
+    sum->red += gdTrueColorGetRed(p) * alpha_factor;
+    sum->green += gdTrueColorGetGreen(p) * alpha_factor;
+    sum->blue += gdTrueColorGetBlue(p) * alpha_factor;
+    sum->alpha_sum += alpha_factor;
+    sum->contrib_sum += pcontribution;
+}
+
+/* Resamples to a truecolor image. The area to draw has been clipped to the size of the image. */
+static void gdResampleTrueColor(gdImagePtr dst, gdImagePtr src, int dstX, int dstY, int srcX,
+                                int srcY, int dstW, int dstH, int srcW, int srcH)
+{
+    int x, y, direct, store_alpha = -1;
+    gdResampleSpan *columns;
+
+    /* Every row uses the same columns, so work them out only once. */
+    columns = (gdResampleSpan *)gdCalloc(dstW, sizeof(gdResampleSpan));
+    if (!columns) {
+        return;
+    }
+    direct = src->trueColor;
+    for (x = 0; x < dstW; x++) {
+        gdResampleGetSpan(&columns[x], x, srcW, dstW);
+        direct = direct && gdResampleSpanInside(&columns[x], srcX, src->cx1, src->cx2);
+    }
+    /* Up to this alpha value, gdImageSetPixel() would only store the color. */
+    if (dstX >= dst->cx1 && dstX + dstW - 1 <= dst->cx2 && dstY >= dst->cy1 &&
+        dstY + dstH - 1 <= dst->cy2) {
+        if (dst->alphaBlendingFlag == gdEffectReplace) {
+            store_alpha = gdAlphaMax;
+        } else if (dst->alphaBlendingFlag == gdEffectAlphaBlend ||
+                   dst->alphaBlendingFlag == gdEffectNormal) {
+            store_alpha = gdAlphaOpaque;
+        }
+    }
+    for (y = dstY; (y < dstY + dstH); y++) {
+        gdResampleSpan rows;
+        int direct_row;
+        gdResampleGetSpan(&rows, y - dstY, srcH, dstH);
+        direct_row = direct && gdResampleSpanInside(&rows, srcY, src->cy1, src->cy2);
+        for (x = dstX; (x < dstX + dstW); x++) {
+            const gdResampleSpan cols = columns[x - dstX];
+            const int last = cols.count - 1;
+            gdResampleSum sum = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            float red, green, blue, alpha;
+            int i, j, color;
+            for (j = 0; j < rows.count; j++) {
+                const int sy = rows.start + j + srcY;
+                const float yportion = gdResampleWeight(&rows, j);
+                if (direct_row) {
+                    const int *p = &src->tpixels[sy][srcX + cols.start];
+                    gdResampleAdd(&sum, p[0], cols.first_weight * yportion);
+                    for (i = 1; i < last; i++) {
+                        gdResampleAdd(&sum, p[i], yportion);
+                    }
+                    if (last > 0) {
+                        gdResampleAdd(&sum, p[last], cols.last_weight * yportion);
+                    }
+                } else {
+                    for (i = 0; i <= last; i++) {
+                        gdResampleAdd(
+                            &sum, gdImageGetTrueColorPixel(src, cols.start + i + srcX, sy),
+                            gdResampleWeight(&cols, i) * yportion);
+                    }
+                }
+            }
+
+            red = sum.red;
+            green = sum.green;
+            blue = sum.blue;
+            alpha = sum.alpha;
+            if (sum.contrib_sum != 0.0) {
+                red /= sum.contrib_sum;
+                green /= sum.contrib_sum;
+                blue /= sum.contrib_sum;
+                alpha /= sum.contrib_sum;
+            }
+            if (sum.alpha_sum != 0.0) {
+                if (sum.contrib_sum != 0.0) {
+                    sum.alpha_sum /= sum.contrib_sum;
+                }
+                red /= sum.alpha_sum;
+                green /= sum.alpha_sum;
+                blue /= sum.alpha_sum;
+            }
+            /* Round up closest next channel value and clamp to max channel value */
+            red = red >= 255.5 ? 255 : red + 0.5;
+            blue = blue >= 255.5 ? 255 : blue + 0.5;
+            green = green >= 255.5 ? 255 : green + 0.5;
+            alpha = alpha >= gdAlphaMax + 0.5 ? gdAlphaMax : alpha + 0.5;
+            color = gdTrueColorAlpha((int)red, (int)green, (int)blue, (int)alpha);
+            if ((int)alpha <= store_alpha) {
+                dst->tpixels[y][x] = color;
+            } else {
+                gdImageSetPixel(dst, x, y, color);
+            }
+        }
+    }
+    gdFree(columns);
+}
+#endif
+
 /**
  * Function: gdImageCopyResampled
  *
@@ -3455,7 +3626,6 @@ BGD_DECLARE(void)
 gdImageCopyResampled(gdImagePtr dst, gdImagePtr src, int dstX, int dstY, int srcX, int srcY,
                      int dstW, int dstH, int srcW, int srcH)
 {
-    int x, y;
     if (!dst->trueColor) {
         gdImageCopyResized(dst, src, dstX, dstY, srcX, srcY, dstW, dstH, srcW, srcH);
         return;
@@ -3463,6 +3633,10 @@ gdImageCopyResampled(gdImagePtr dst, gdImagePtr src, int dstX, int dstY, int src
     if (!gdImageClipCopyResized(dst, &dstX, &dstY, &dstW, &dstH, &srcX, &srcY, &srcW, &srcH)) {
         return;
     }
+#if FLT_EVAL_METHOD == 0
+    gdResampleTrueColor(dst, src, dstX, dstY, srcX, srcY, dstW, dstH, srcW, srcH);
+#else
+    int x, y;
     for (y = dstY; (y < dstY + dstH); y++) {
         for (x = dstX; (x < dstX + dstW); x++) {
             float sy1, sy2, sx1, sx2;
@@ -3543,6 +3717,7 @@ gdImageCopyResampled(gdImagePtr dst, gdImagePtr src, int dstX, int dstY, int src
                             gdTrueColorAlpha((int)red, (int)green, (int)blue, (int)alpha));
         }
     }
+#endif
 }
 
 /**
