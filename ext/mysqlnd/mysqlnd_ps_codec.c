@@ -21,6 +21,7 @@
 #include "mysqlnd_ps.h"
 #include "mysqlnd_priv.h"
 #include "mysqlnd_debug.h"
+#include "zend_bitset.h"
 #include "mysql_float_to_double.h"
 
 
@@ -633,34 +634,67 @@ mysqlnd_stmt_execute_store_types(MYSQLND_STMT_DATA * stmt, zval * copies, zend_u
 /* }}} */
 
 
+/* {{{ mysqlnd_stmt_find_double_bindings
+   Adds each parameter to bound_again whose variable is bound again at a later position */
+static void
+mysqlnd_stmt_find_double_bindings(const MYSQLND_STMT_DATA * stmt, zend_bitset bound_again)
+{
+	unsigned int i;
+
+	/*
+	  Walk backwards and flag each reference: one that is flagged already is bound again later.
+	  The flags are gone before any other code runs.
+	*/
+	for (i = stmt->param_count; i > 0; i--) {
+		zval *bind_var = &stmt->param_bind[i - 1].zv;
+		if (Z_ISREF_P(bind_var)) {
+			if (Z_IS_RECURSIVE_P(bind_var)) {
+				zend_bitset_incl(bound_again, i - 1);
+			} else {
+				Z_PROTECT_RECURSION_P(bind_var);
+			}
+		}
+	}
+	for (i = 0; i < stmt->param_count; i++) {
+		zval *bind_var = &stmt->param_bind[i].zv;
+		if (Z_ISREF_P(bind_var)) {
+			Z_UNPROTECT_RECURSION_P(bind_var);
+		}
+	}
+}
+/* }}} */
+
+
 /* {{{ mysqlnd_stmt_execute_calculate_param_values_size */
 static enum_func_status
 mysqlnd_stmt_execute_calculate_param_values_size(MYSQLND_STMT_DATA * stmt, zval ** copies_param, size_t * data_size)
 {
 	unsigned int i;
+	enum_func_status ret = FAIL;
+	const uint32_t bitset_len = zend_bitset_len(stmt->param_count);
+	zend_bitset bound_again;
+	ALLOCA_FLAG(use_heap)
 	DBG_ENTER("mysqlnd_stmt_execute_calculate_param_values_size");
+
+	bound_again = ZEND_BITSET_ALLOCA(bitset_len, use_heap);
+	zend_bitset_clear(bound_again, bitset_len);
+	mysqlnd_stmt_find_double_bindings(stmt, bound_again);
+
 	for (i = 0; i < stmt->param_count; i++) {
 		unsigned short is_longlong = 0;
-		unsigned int j;
-		zval *bind_var, *the_var = &stmt->param_bind[i].zv;
+		zval *the_var = &stmt->param_bind[i].zv;
 
-		bind_var = the_var;
 		ZVAL_DEREF(the_var);
 		if ((stmt->param_bind[i].type != MYSQL_TYPE_LONG_BLOB && Z_TYPE_P(the_var) == IS_NULL)) {
 			continue;
 		}
 
-		if (Z_ISREF_P(bind_var)) {
-			for (j = i + 1; j < stmt->param_count; j++) {
-				if (Z_ISREF(stmt->param_bind[j].zv) && Z_REFVAL(stmt->param_bind[j].zv) == the_var) {
-					/* Double binding of the same zval, make a copy */
-					if (!*copies_param || Z_ISUNDEF((*copies_param)[i])) {
-						if (PASS != mysqlnd_stmt_copy_it(copies_param, the_var, stmt->param_count, i)) {
-							SET_OOM_ERROR(stmt->error_info);
-							goto end;
-						}
-					}
-					break;
+		if (zend_bitset_in(bound_again, i)) {
+			/* Double binding of the same zval, make a copy */
+			if (!*copies_param || Z_ISUNDEF((*copies_param)[i])) {
+				if (PASS != mysqlnd_stmt_copy_it(copies_param, the_var, stmt->param_count, i)) {
+					SET_OOM_ERROR(stmt->error_info);
+					goto end;
 				}
 			}
 		}
@@ -720,9 +754,10 @@ use_string:
 				break;
 		}
 	}
-	DBG_RETURN(PASS);
+	ret = PASS;
 end:
-	DBG_RETURN(FAIL);
+	free_alloca(bound_again, use_heap);
+	DBG_RETURN(ret);
 }
 /* }}} */
 
