@@ -12,6 +12,7 @@
 #else
 #include <unistd.h>
 #endif
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <time.h>
@@ -493,6 +494,10 @@ gdImageColor(gdImagePtr src, const int red, const int green, const int blue, con
     return 1;
 }
 
+/* Where float values may keep extra bits, as with the x87 FPU, any change of the code can change the
+   last rounding. Such builds keep the old loop in gdImageConvolution(), so that the results stay the
+   same. */
+#if FLT_EVAL_METHOD == 0
 /* The number of pixels handled at once. Loops of a fixed length are what compilers can turn into
    vector instructions with the usual optimization flags. */
 #define GD_CONVOLUTION_STEP 8
@@ -610,6 +615,7 @@ static int gdConvolutionTrueColor(gdImagePtr src, float filter[3][3], float filt
     gdFree(buffer);
     return 1;
 }
+#endif
 
 /**
  * Function: gdImageConvolution
@@ -648,9 +654,11 @@ gdImageConvolution(gdImagePtr src, float filter[3][3], float filter_div, float o
         return 0;
     }
 
+#if FLT_EVAL_METHOD == 0
     if (src->trueColor) {
         return gdConvolutionTrueColor(src, filter, filter_div, offset);
     }
+#endif
 
     /* We need the orinal image with each safe neoghb. pixel */
     srcback = gdImageCreateTrueColor(src->sx, src->sy);
