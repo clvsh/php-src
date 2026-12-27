@@ -16,6 +16,7 @@
 #include "php_hash.h"
 #include "php_hash_crc32.h"
 #include "php_hash_crc32_tables.h"
+#include "ext/standard/crc32.h"
 #include "ext/standard/crc32_x86.h"
 
 PHP_HASH_API void PHP_CRC32Init(PHP_CRC32_CTX *context, ZEND_ATTRIBUTE_UNUSED HashTable *args)
@@ -38,15 +39,15 @@ PHP_HASH_API void PHP_CRC32Update(PHP_CRC32_CTX *context, const unsigned char *i
 
 PHP_HASH_API void PHP_CRC32BUpdate(PHP_CRC32_CTX *context, const unsigned char *input, size_t len)
 {
-	size_t i = 0;
-
-#if defined(ZEND_INTRIN_SSE4_2_PCLMUL_NATIVE) || defined(ZEND_INTRIN_SSE4_2_PCLMUL_RESOLVER)
-	i += crc32_x86_simd_update(X86_CRC32B, &context->state, input, len);
-#endif
-
-	for (; i < len; ++i) {
-		context->state = (context->state >> 8) ^ crc32b_table[(context->state ^ input[i]) & 0xff];
+#ifdef WORDS_BIGENDIAN
+	/* The aarch64 code in crc32.c loads whole words and needs them in little-endian order. */
+	for (size_t i = 0; i < len; ++i) {
+		CRC32(context->state, input[i]);
 	}
+#else
+	/* Same polynomial and register layout as crc32(), so share its hardware support. */
+	context->state = php_crc32_bulk_update(context->state, (const char *) input, len);
+#endif
 }
 
 PHP_HASH_API void PHP_CRC32CUpdate(PHP_CRC32_CTX *context, const unsigned char *input, size_t len)
