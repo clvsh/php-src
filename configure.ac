@@ -727,20 +727,11 @@ AS_VAR_IF([php_cv_func___crc32d], [yes],
 
 AC_CACHE_CHECK([for aarch64 SHA intrinsics], [php_cv_have_aarch64_sha],
 [AC_LINK_IFELSE([AC_LANG_SOURCE([[
-#if !defined(__aarch64__) || !defined(__GNUC__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-# error "Only for little-endian aarch64"
+#if !defined(__linux__) || !defined(__aarch64__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+# error "Only for little-endian aarch64 Linux"
 #endif
 #include <arm_neon.h>
-#if defined(__linux__)
-# include <sys/auxv.h>
-static unsigned long features(void) {
-  return getauxval(AT_HWCAP) & (HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_SHA512);
-}
-#elif defined(__APPLE__)
-static unsigned long features(void) { return 0; }
-#else
-# error "No run-time detection for this system"
-#endif
+#include <sys/auxv.h>
 #ifdef __clang__
 # define TARGET_SHA2 __attribute__((target("sha2")))
 # define TARGET_SHA512 __attribute__((target("sha3")))
@@ -759,7 +750,7 @@ TARGET_SHA512 static void sha512(uint64_t *x) {
 int main(void) {
   uint32_t x[4] = {0};
   uint64_t y[2] = {0};
-  if (features()) {
+  if (getauxval(AT_HWCAP) & (HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_SHA512)) {
     sha2(x);
     sha512(y);
   }

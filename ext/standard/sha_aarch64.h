@@ -15,16 +15,12 @@
 
 /* Run-time detection of the Armv8 SHA instructions, shared by sha1.c and ext/hash/hash_sha.c.
  *
- * configure defines HAVE_AARCH64_SHA for little-endian aarch64 on Linux and macOS if the compiler
- * can use the intrinsics in single functions, without a global -march flag. */
+ * configure defines HAVE_AARCH64_SHA for little-endian aarch64 Linux if the compiler can use the
+ * intrinsics in single functions, without a global -march flag. */
 #ifdef HAVE_AARCH64_SHA
 
 #include <arm_neon.h>
-#ifdef __APPLE__
-# include <sys/sysctl.h>
-#else
-# include <sys/auxv.h>
-#endif
+#include <sys/auxv.h>
 
 #ifdef __clang__
 # define PHP_AARCH64_TARGET_SHA2 __attribute__((target("sha2")))
@@ -47,15 +43,6 @@ static inline int php_aarch64_sha_features(void)
 	}
 
 	int features = 0;
-#ifdef __APPLE__
-	/* Every Mac with an Arm CPU has the SHA-1 and SHA-256 instructions. */
-	features = PHP_AARCH64_SHA1 | PHP_AARCH64_SHA256;
-	int has_sha512 = 0;
-	size_t len = sizeof(has_sha512);
-	if (sysctlbyname("hw.optional.armv8_2_sha512", &has_sha512, &len, NULL, 0) == 0 && has_sha512) {
-		features |= PHP_AARCH64_SHA512;
-	}
-#else
 	unsigned long hwcap = getauxval(AT_HWCAP);
 	if (hwcap & HWCAP_SHA1) {
 		features |= PHP_AARCH64_SHA1;
@@ -66,7 +53,6 @@ static inline int php_aarch64_sha_features(void)
 	if (hwcap & HWCAP_SHA512) {
 		features |= PHP_AARCH64_SHA512;
 	}
-#endif
 
 	res = features;
 	return res;
