@@ -82,10 +82,18 @@ struct php_openssl_libctx {
 	char *propq;
 };
 
+/* LibreSSL has no functions to set up only a part of the default verify paths */
+#if !defined(PHP_WIN32) && !defined(LIBRESSL_VERSION_NUMBER)
+# define PHP_OPENSSL_CAFILE_CACHE 1
+#endif
+
 ZEND_BEGIN_MODULE_GLOBALS(openssl)
 	struct php_openssl_errors *errors;
 	struct php_openssl_errors *errors_mark;
 	struct php_openssl_libctx ctx;
+#ifdef PHP_OPENSSL_CAFILE_CACHE
+	HashTable cafiles; /* parsed CA files by path, see xp_ssl.c */
+#endif
 ZEND_END_MODULE_GLOBALS(openssl)
 
 #define PHP_OPENSSL_LIBCTX OPENSSL_G(ctx).libctx
@@ -98,6 +106,9 @@ ZEND_TSRMLS_CACHE_EXTERN();
 #endif
 
 php_stream_transport_factory_func php_openssl_ssl_socket_factory;
+#ifdef PHP_OPENSSL_CAFILE_CACHE
+void php_openssl_cafile_dtor(zval *zv);
+#endif
 
 void php_openssl_store_errors(void);
 void php_openssl_errors_set_mark(void);

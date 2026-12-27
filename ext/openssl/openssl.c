@@ -851,6 +851,9 @@ PHP_GINIT_FUNCTION(openssl)
 #endif
 	openssl_globals->errors = NULL;
 	openssl_globals->errors_mark = NULL;
+#ifdef PHP_OPENSSL_CAFILE_CACHE
+	zend_hash_init(&openssl_globals->cafiles, 0, NULL, php_openssl_cafile_dtor, true);
+#endif
 	php_openssl_backend_init_libctx(&openssl_globals->ctx);
 }
 /* }}} */
@@ -864,6 +867,9 @@ PHP_GSHUTDOWN_FUNCTION(openssl)
 	if (openssl_globals->errors_mark) {
 		pefree(openssl_globals->errors_mark, 1);
 	}
+#ifdef PHP_OPENSSL_CAFILE_CACHE
+	zend_hash_destroy(&openssl_globals->cafiles);
+#endif
 	php_openssl_backend_destroy_libctx(&openssl_globals->ctx);
 }
 /* }}} */

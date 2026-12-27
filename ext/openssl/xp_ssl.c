@@ -54,6 +54,11 @@
 #include <arpa/inet.h>
 #endif
 
+#ifdef PHP_OPENSSL_CAFILE_CACHE
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 /* Flags for determining allowed stream crypto methods */
 #define STREAM_CRYPTO_IS_CLIENT            (1<<0)
 #define STREAM_CRYPTO_METHOD_SSLv2         (1<<1)
@@ -979,6 +984,198 @@ stream_complete:
 }
 /* }}} */
 
+#ifdef PHP_OPENSSL_CAFILE_CACHE
+/* Parsing a system CA bundle (about 150 certificates) takes several times longer than the rest of
+ * a TLS handshake, so the parsed certificates and CRLs are kept. The file is still read for every
+ * SSL_CTX, and they are only used if its contents are the same byte for byte. The X509_STORE is
+ * never shared: it also collects what is found through capath, which has to be looked up again. */
+#define PHP_OPENSSL_CAFILE_CACHE_ENTRIES 4
+#define PHP_OPENSSL_CAFILE_CACHE_MAX_SIZE (1024 * 1024)
+
+ZEND_EXTERN_MODULE_GLOBALS(openssl)
+
+typedef struct _php_openssl_cafile_t {
+	STACK_OF(X509_INFO) *objects;
+	size_t size;
+	char contents[1];
+} php_openssl_cafile_t;
+
+static void php_openssl_cafile_free(php_openssl_cafile_t *file) /* {{{ */
+{
+	sk_X509_INFO_pop_free(file->objects, X509_INFO_free);
+	pefree(file, 1);
+}
+/* }}} */
+
+void php_openssl_cafile_dtor(zval *zv) /* {{{ */
+{
+	php_openssl_cafile_free(Z_PTR_P(zv));
+}
+/* }}} */
+
+static php_openssl_cafile_t *php_openssl_cafile_read(const char *path) /* {{{ */
+{
+	zend_stat_t st;
+	int fd;
+
+	/* Check the type before opening it, a FIFO can only be read once */
+	if (zend_stat(path, &st) != 0 || !S_ISREG(st.st_mode)
+			|| st.st_size <= 0 || st.st_size > PHP_OPENSSL_CAFILE_CACHE_MAX_SIZE
+			|| (fd = open(path, O_RDONLY)) < 0) {
+		return NULL;
+	}
+
+	/* There is room for one more byte, to notice a file that grows */
+	php_openssl_cafile_t *file = pemalloc(sizeof(php_openssl_cafile_t) + st.st_size, 1);
+	ssize_t nread;
+
+	file->objects = NULL;
+	file->size = 0;
+	while ((nread = read(fd, file->contents + file->size, st.st_size + 1 - file->size)) > 0) {
+		file->size += nread;
+	}
+	close(fd);
+
+	if (nread < 0 || file->size != (size_t) st.st_size) {
+		php_openssl_cafile_free(file);
+		return NULL;
+	}
+
+	return file;
+}
+/* }}} */
+
+static bool php_openssl_cafile_parse(php_openssl_cafile_t *file) /* {{{ */
+{
+	/* OpenSSL cuts the lines of a file at a NUL byte, but not those of a memory buffer.
+	 * Private keys do not belong in here and must not stay in memory. */
+	if (memchr(file->contents, '\0', file->size)
+			|| zend_memnstr(file->contents, ZEND_STRL("PRIVATE KEY"), file->contents + file->size)
+			|| ERR_peek_error() != 0) {
+		return false;
+	}
+
+	BIO *in = BIO_new_mem_buf(file->contents, (int) file->size);
+	if (in == NULL) {
+		return false;
+	}
+
+	file->objects = PEM_X509_INFO_read_bio(in, NULL, NULL, "");
+	BIO_free(in);
+
+	/* Some errors in a certificate are only reported when it is used for the first time. Do not
+	 * keep such certificates, the errors would be missing from the warnings of later connections. */
+	for (int i = 0; i < sk_X509_INFO_num(file->objects); i++) {
+		X509 *cert = sk_X509_INFO_value(file->objects, i)->x509;
+		if (cert) {
+			X509_check_purpose(cert, -1, 0);
+		}
+	}
+
+	/* If there was any error, let OpenSSL load the file and report it */
+	bool usable = ERR_peek_error() == 0 && sk_X509_INFO_num(file->objects) > 0;
+	ERR_clear_error();
+
+	return usable;
+}
+/* }}} */
+
+static const php_openssl_cafile_t *php_openssl_cafile_get(const char *path) /* {{{ */
+{
+	HashTable *cafiles = &OPENSSL_G(cafiles);
+	size_t path_len = strlen(path);
+	php_openssl_cafile_t *file = php_openssl_cafile_read(path);
+
+	if (file == NULL) {
+		return NULL;
+	}
+
+	php_openssl_cafile_t *cached = zend_hash_str_find_ptr(cafiles, path, path_len);
+	if (cached) {
+		if (cached->size == file->size && !memcmp(cached->contents, file->contents, file->size)) {
+			php_openssl_cafile_free(file);
+#if PHP_OPENSSL_API_VERSION < 0x30000
+			/* Parsing clears the error queue before OpenSSL 3.0 */
+			ERR_clear_error();
+#endif
+			return cached;
+		}
+		zend_hash_str_del(cafiles, path, path_len);
+	}
+
+	if (!php_openssl_cafile_parse(file)) {
+		php_openssl_cafile_free(file);
+		return NULL;
+	}
+
+	if (zend_hash_num_elements(cafiles) >= PHP_OPENSSL_CAFILE_CACHE_ENTRIES) {
+		zend_string *oldest;
+		ZEND_HASH_MAP_FOREACH_STR_KEY(cafiles, oldest) {
+			zend_hash_del(cafiles, oldest);
+			break;
+		} ZEND_HASH_FOREACH_END();
+	}
+
+	return zend_hash_str_add_new_ptr(cafiles, path, path_len, file);
+}
+/* }}} */
+
+/* Adds the same objects in the same order as X509_load_cert_crl_file(). If it returns false, OpenSSL
+ * has to load the file. */
+static bool php_openssl_add_cafile(SSL_CTX *ctx, const char *path) /* {{{ */
+{
+	const php_openssl_cafile_t *file = php_openssl_cafile_get(path);
+	X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+
+	if (file == NULL) {
+		return false;
+	}
+
+	for (int i = 0; i < sk_X509_INFO_num(file->objects); i++) {
+		const X509_INFO *info = sk_X509_INFO_value(file->objects, i);
+		if ((info->x509 && !X509_STORE_add_cert(store, info->x509))
+				|| (info->crl && !X509_STORE_add_crl(store, info->crl))) {
+			return false;
+		}
+	}
+
+	return true;
+}
+/* }}} */
+
+static int php_openssl_load_verify_locations(SSL_CTX *ctx, const char *cafile, const char *capath) /* {{{ */
+{
+	if (cafile && php_openssl_add_cafile(ctx, cafile)) {
+		return !capath || SSL_CTX_load_verify_locations(ctx, NULL, capath);
+	}
+
+	return SSL_CTX_load_verify_locations(ctx, cafile, capath);
+}
+/* }}} */
+
+static int php_openssl_set_default_verify_paths(SSL_CTX *ctx) /* {{{ */
+{
+	/* Like OpenSSL, do not trust the environment of a setuid process */
+	const char *cafile = OPENSSL_issetugid() ? NULL : getenv(X509_get_default_cert_file_env());
+
+	if (!php_openssl_add_cafile(ctx, cafile ? cafile : X509_get_default_cert_file())) {
+		return SSL_CTX_set_default_verify_paths(ctx);
+	}
+
+	int result = SSL_CTX_set_default_verify_dir(ctx);
+#if PHP_OPENSSL_API_VERSION >= 0x30000
+	result = result && SSL_CTX_set_default_verify_store(ctx);
+#endif
+	ERR_clear_error();
+
+	return result;
+}
+/* }}} */
+#else
+# define php_openssl_load_verify_locations SSL_CTX_load_verify_locations
+# define php_openssl_set_default_verify_paths SSL_CTX_set_default_verify_paths
+#endif
+
 static zend_result php_openssl_enable_peer_verification(SSL_CTX *ctx, php_stream *stream) /* {{{ */
 {
 	zval *val = NULL;
@@ -1009,7 +1206,7 @@ static zend_result php_openssl_enable_peer_verification(SSL_CTX *ctx, php_stream
 	}
 
 	if (cafile || capath) {
-		if (!SSL_CTX_load_verify_locations(ctx, cafile, capath)) {
+		if (!php_openssl_load_verify_locations(ctx, cafile, capath)) {
 			ERR_clear_error();
 			if (cafile && !php_openssl_load_stream_cafile(SSL_CTX_get_cert_store(ctx), cafile)) {
 				return FAILURE;
@@ -1019,7 +1216,7 @@ static zend_result php_openssl_enable_peer_verification(SSL_CTX *ctx, php_stream
 #ifdef PHP_WIN32
 		SSL_CTX_set_cert_verify_callback(ctx, php_openssl_win_cert_verify_callback, NULL);
 #else
-		if (sslsock->is_client && !SSL_CTX_set_default_verify_paths(ctx)) {
+		if (sslsock->is_client && !php_openssl_set_default_verify_paths(ctx)) {
 			php_stream_warn(stream, ProtocolError,
 				"Unable to set default verify locations and no CA settings specified");
 			return FAILURE;
