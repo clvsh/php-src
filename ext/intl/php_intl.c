@@ -137,6 +137,7 @@ PHP_INI_END()
 /* }}} */
 
 static PHP_GINIT_FUNCTION(intl);
+static PHP_GSHUTDOWN_FUNCTION(intl);
 
 /* {{{ intl_module_entry */
 zend_module_entry intl_module_entry = {
@@ -151,7 +152,7 @@ zend_module_entry intl_module_entry = {
 	PHP_INTL_VERSION,
 	PHP_MODULE_GLOBALS(intl),   /* globals descriptor */
 	PHP_GINIT(intl),            /* globals ctor */
-	NULL,                       /* globals dtor */
+	PHP_GSHUTDOWN(intl),        /* globals dtor */
 	NULL,                       /* post deactivate */
 	STANDARD_MODULE_PROPERTIES_EX
 };
@@ -171,6 +172,13 @@ static PHP_GINIT_FUNCTION(intl)
 	ZEND_TSRMLS_CACHE_UPDATE();
 #endif
 	memset( intl_globals, 0, sizeof(zend_intl_globals) );
+}
+/* }}} */
+
+/* {{{ PHP_GSHUTDOWN_FUNCTION */
+static PHP_GSHUTDOWN_FUNCTION(intl)
+{
+	transliterator_free_cache( intl_globals );
 }
 /* }}} */
 
@@ -267,6 +275,8 @@ PHP_MSHUTDOWN_FUNCTION( intl )
 
 	cleanup = getenv(EXPLICIT_CLEANUP_ENV_VAR);
 	if (cleanup != NULL && !(cleanup[0] == '0' && cleanup[1] == '\0')) {
+		/* ICU objects must be closed before u_cleanup() */
+		transliterator_free_cache( ZEND_MODULE_GLOBALS_BULK(intl) );
 		u_cleanup();
 	}
 
