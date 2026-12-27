@@ -62,6 +62,10 @@ typedef struct _spl_ptr_llist_element {
 typedef struct _spl_ptr_llist {
 	spl_ptr_llist_element *head;
 	spl_ptr_llist_element *tail;
+	/* The element that spl_ptr_llist_offset() found last, or NULL. It isn't refcounted: whoever unlinks
+	 * an element or changes the position of existing elements must reset or move it. */
+	spl_ptr_llist_element *cursor;
+	int cursor_pos; /* counted from the head */
 	int count;
 } spl_ptr_llist;
 
@@ -95,6 +99,8 @@ static spl_ptr_llist *spl_ptr_llist_init(void) /* {{{ */
 
 	llist->head  = NULL;
 	llist->tail  = NULL;
+	llist->cursor = NULL;
+	llist->cursor_pos = 0;
 	llist->count = 0;
 
 	return llist;
@@ -124,24 +130,31 @@ static void spl_ptr_llist_destroy(spl_ptr_llist *llist) /* {{{ */
 
 static spl_ptr_llist_element *spl_ptr_llist_offset(spl_ptr_llist *llist, zend_long offset, int backward) /* {{{ */
 {
+	ZEND_ASSERT(offset >= 0 && offset < llist->count);
 
-	spl_ptr_llist_element *current;
+	int target = backward ? llist->count - 1 - (int) offset : (int) offset;
+	spl_ptr_llist_element *current = llist->head;
 	int pos = 0;
 
-	if (backward) {
+	/* Start at the head, the tail or the element found last, whichever is closest */
+	if (target > llist->count / 2) {
 		current = llist->tail;
-	} else {
-		current = llist->head;
+		pos = llist->count - 1;
+	}
+	if (llist->cursor && abs(target - llist->cursor_pos) < abs(target - pos)) {
+		current = llist->cursor;
+		pos = llist->cursor_pos;
 	}
 
-	while (current && pos < offset) {
-		pos++;
-		if (backward) {
-			current = current->prev;
-		} else {
-			current = current->next;
-		}
+	for (; pos < target; pos++) {
+		current = current->next;
 	}
+	for (; pos > target; pos--) {
+		current = current->prev;
+	}
+
+	llist->cursor = current;
+	llist->cursor_pos = target;
 
 	return current;
 }
@@ -163,6 +176,7 @@ static void spl_ptr_llist_unshift(spl_ptr_llist *llist, zval *data) /* {{{ */
 	}
 
 	llist->head = elem;
+	llist->cursor = NULL;
 	llist->count++;
 }
 /* }}} */
@@ -203,6 +217,7 @@ static void spl_ptr_llist_pop(spl_ptr_llist *llist, zval *ret) /* {{{ */
 	}
 
 	llist->tail = tail->prev;
+	llist->cursor = NULL;
 	llist->count--;
 	ZVAL_COPY_VALUE(ret, &tail->data);
 	ZVAL_UNDEF(&tail->data);
@@ -253,6 +268,7 @@ static void spl_ptr_llist_shift(spl_ptr_llist *llist, zval *ret) /* {{{ */
 	}
 
 	llist->head = head->next;
+	llist->cursor = NULL;
 	llist->count--;
 	ZVAL_COPY_VALUE(ret, &head->data);
 	ZVAL_UNDEF(&head->data);
@@ -740,6 +756,9 @@ PHP_METHOD(SplDoublyLinkedList, offsetUnset)
 			llist->tail = element->prev;
 		}
 
+		/* The next element takes the position of this one */
+		llist->cursor = element->next;
+
 		/* Keep consistency if element is kept alive. */
 		element->prev = NULL;
 		element->next = NULL;
@@ -1148,6 +1167,9 @@ PHP_METHOD(SplDoublyLinkedList, add)
 			element->prev->next = elem;
 		}
 		element->prev = elem;
+
+		/* The new element takes the position of the one found above */
+		intern->llist->cursor = elem;
 
 		intern->llist->count++;
 	}
