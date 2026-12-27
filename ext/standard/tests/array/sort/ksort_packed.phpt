@@ -27,6 +27,14 @@ show('holes', $a);
 ksort($a);
 show('no longer packed', $a);
 
+// The list becomes a hash, which never lowers the next key.
+$a = ['a', 'b', 'c', 'd'];
+ksort($a);
+unset($a[2], $a[3]);
+$a[2] = 'refilled';
+$a[] = 'next';
+show('removed at the end', $a);
+
 echo "-- Internal pointer --\n";
 $a = [1, 2, 3];
 end($a);
@@ -108,6 +116,7 @@ list:                       {"0":"c","1":"b","2":"a","3":"next"}
 bool(true)
 holes:                      {"1":"b","3":"d","5":"next","2":"refilled"}
 no longer packed:           {"1":"b","2":"refilled","3":"d","5":"next"}
+removed at the end:         {"0":"a","1":"b","2":"refilled","4":"next"}
 -- Internal pointer --
 int(0)
 int(1)

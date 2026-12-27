@@ -760,12 +760,12 @@ PHP_FUNCTION(ksort)
 		Z_PARAM_LONG(sort_type)
 	ZEND_PARSE_PARAMETERS_END();
 
-	/* The keys of a packed array are always in ascending order. */
-	if (sort_type == PHP_SORT_REGULAR && HT_IS_PACKED(array)) {
-		/* As when sorting, only reset the pointer if there is more than one element. */
-		if (zend_hash_num_elements(array) > 1) {
-			array->nInternalPointer = 0;
-		}
+	/* The keys of a packed array are always in ascending order. Only skip the sorting itself,
+	 * and leave the array in the same state as zend_array_sort(). */
+	if (sort_type == PHP_SORT_REGULAR && HT_IS_PACKED(array) && zend_hash_num_elements(array) > 1) {
+		zend_hash_packed_to_hash(array);
+		array->nInternalPointer = 0;
+		gc_check_possible_root((zend_refcounted *) array);
 		RETURN_TRUE;
 	}
 
