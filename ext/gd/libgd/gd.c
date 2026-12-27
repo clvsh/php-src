@@ -2920,6 +2920,74 @@ BGD_DECLARE(gdImagePtr) gdImageClone(gdImagePtr src)
     return dst;
 }
 
+/* The number of pixels gdCopyTrueColor() handles at once. Loops of a fixed length are what compilers
+   can turn into vector instructions with the usual optimization flags. */
+#define GD_COPY_STEP 8
+
+/* Copies GD_COPY_STEP pixels if none of them is transparent or greater than max. */
+static inline int gdCopyPlainPixels(int *dst, const int *src, int transparent, unsigned int max)
+{
+    int i, other = 0;
+    for (i = 0; i < GD_COPY_STEP; i++) {
+        other |= ((unsigned int)src[i] > max) | (src[i] == transparent);
+    }
+    if (other) {
+        return 0;
+    }
+    memcpy(dst, src, GD_COPY_STEP * sizeof(int));
+    return 1;
+}
+
+/* Copies between two truecolor images. Returns 0 without copying if single pixels need a check. */
+static int gdCopyTrueColor(gdImagePtr dst, gdImagePtr src, int dstX, int dstY, int srcX, int srcY,
+                           int w, int h)
+{
+    const int transparent = src->transparent;
+    unsigned int max;
+    int x, y;
+
+    if (src == dst || srcX < src->cx1 || w > src->cx2 - srcX + 1 || srcY < src->cy1 ||
+        h > src->cy2 - srcY + 1 || dstX < dst->cx1 || w > dst->cx2 - dstX + 1 ||
+        dstY < dst->cy1 || h > dst->cy2 - dstY + 1) {
+        return 0;
+    }
+    /* Up to this value, gdImageSetPixel() would only store the color. Negative values are greater,
+       because some of them are special colors. */
+    if (dst->alphaBlendingFlag == gdEffectReplace) {
+        max = 0x7fffffff;
+    } else if (dst->alphaBlendingFlag == gdEffectAlphaBlend ||
+               dst->alphaBlendingFlag == gdEffectNormal) {
+        max = 0x00ffffff;
+    } else {
+        return 0;
+    }
+    for (y = 0; y < h; y++) {
+        int *to = &dst->tpixels[dstY + y][dstX];
+        const int *from = &src->tpixels[srcY + y][srcX];
+        x = 0;
+        while (x < w) {
+            const int end = MIN(x + GD_COPY_STEP, w);
+            if (end - x == GD_COPY_STEP &&
+                gdCopyPlainPixels(&to[x], &from[x], transparent, max)) {
+                x = end;
+                continue;
+            }
+            for (; x < end; x++) {
+                const int c = from[x];
+                if (c == transparent) {
+                    continue;
+                }
+                if ((unsigned int)c <= max) {
+                    to[x] = c;
+                } else {
+                    gdImageSetPixel(dst, dstX + x, dstY + y, c);
+                }
+            }
+        }
+    }
+    return 1;
+}
+
 /**
  * Function: gdImageCopy
  *
@@ -2957,6 +3025,9 @@ gdImageCopy(gdImagePtr dst, gdImagePtr src, int dstX, int dstY, int srcX, int sr
          */
 
         if (src->trueColor) {
+            if (gdCopyTrueColor(dst, src, dstX, dstY, srcX, srcY, w, h)) {
+                return;
+            }
             for (y = 0; (y < h); y++) {
                 for (x = 0; (x < w); x++) {
                     int c = gdImageGetTrueColorPixel(src, srcX + x, srcY + y);
