@@ -16,8 +16,13 @@
 #define TRANSLITERATOR_TRANSLITERATOR_H
 
 #include <php.h>
+#include "php_intl.h"
 #include <unicode/utrans.h>
 
 smart_str transliterator_parse_error_to_string( UParseError* pe );
+
+BEGIN_EXTERN_C()
+void transliterator_free_cache( zend_intl_globals *globals );
+END_EXTERN_C()
 
 #endif /* #ifndef TRANSLITERATOR_TRANSLITERATOR_H */

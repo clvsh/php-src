@@ -35,6 +35,52 @@
 
 #include <zend_exceptions.h>
 
+/* transliterator_transliterate() accepts an ID instead of an object. Opening a transliterator takes much longer than
+ * transliterating a short string with it, so the last ones which were opened for this are kept. An ID always stands for
+ * the same rules, and transliterating does not change a transliterator. */
+#define TRANSLITERATOR_CACHE_SIZE 16
+/* Longer IDs are not kept, to limit the memory which the cache can hold */
+#define TRANSLITERATOR_CACHE_MAX_ID_LEN 256
+
+static void transliterator_cache_dtor( zval *zv )
+{
+	delete static_cast<Transliterator *>( Z_PTR_P( zv ) );
+}
+
+U_CFUNC void transliterator_free_cache( zend_intl_globals *globals )
+{
+	if( globals->transliterators )
+	{
+		zend_hash_destroy( globals->transliterators );
+		pefree( globals->transliterators, true );
+		globals->transliterators = nullptr;
+	}
+}
+
+/* Takes ownership of utrans */
+static void transliterator_cache_add( const zend_string *id, Transliterator *utrans )
+{
+	HashTable *cache = INTL_G( transliterators );
+
+	if( !cache )
+	{
+		cache = static_cast<HashTable *>( pemalloc( sizeof( HashTable ), true ) );
+		zend_hash_init( cache, TRANSLITERATOR_CACHE_SIZE, nullptr, transliterator_cache_dtor, true );
+		INTL_G( transliterators ) = cache;
+	}
+	else if( zend_hash_num_elements( cache ) == TRANSLITERATOR_CACHE_SIZE )
+	{
+		/* Replace the oldest one */
+		zend_string *oldest;
+		ZEND_HASH_MAP_FOREACH_STR_KEY( cache, oldest ) {
+			zend_hash_del( cache, oldest );
+			break;
+		} ZEND_HASH_FOREACH_END();
+	}
+	/* This makes a persistent copy of the ID */
+	zend_hash_str_add_new_ptr( cache, ZSTR_VAL( id ), ZSTR_LEN( id ), utrans );
+}
+
 static int create_transliterator( const char *str_id, size_t str_id_len, zend_long direction, zval *object )
 {
 	Transliterator_object *to;
@@ -295,6 +341,7 @@ U_CFUNC PHP_FUNCTION( transliterator_transliterate )
 	zend_long	start		= 0,
 				limit		= -1;
 	bool		is_method;
+	Transliterator *utrans	= nullptr;
 	zval 		tmp_object;
 	TRANSLITERATOR_METHOD_INIT_VARS;
 
@@ -317,10 +364,29 @@ U_CFUNC PHP_FUNCTION( transliterator_transliterate )
 		ZEND_PARSE_PARAMETERS_END();
 
 		if (arg1_str) { /* not a transliterator object as first argument */
-			int res;
 			object = &tmp_object;
-			res = create_transliterator(ZSTR_VAL(arg1_str), ZSTR_LEN(arg1_str), TRANSLITERATOR_FORWARD, object);
-			if( res == FAILURE )
+			if( INTL_G( transliterators ) )
+			{
+				utrans = static_cast<Transliterator *>( zend_hash_find_ptr( INTL_G( transliterators ), arg1_str ) );
+			}
+			if( utrans )
+			{
+				intl_error_reset( nullptr );
+				/* Only used for the errors of this call */
+				object_init_ex( object, Transliterator_ce_ptr );
+			}
+			else if( create_transliterator( ZSTR_VAL( arg1_str ), ZSTR_LEN( arg1_str ), TRANSLITERATOR_FORWARD, object ) == SUCCESS )
+			{
+				if( ZSTR_LEN( arg1_str ) <= TRANSLITERATOR_CACHE_MAX_ID_LEN )
+				{
+					/* From now on, the cache owns it instead of the object */
+					to = Z_INTL_TRANSLITERATOR_P( object );
+					utrans = to->utrans;
+					to->utrans = nullptr;
+					transliterator_cache_add( arg1_str, utrans );
+				}
+			}
+			else
 			{
 				if (!EG(exception)) {
 					zend_string *message = intl_error_get_message( nullptr );
@@ -357,7 +423,11 @@ U_CFUNC PHP_FUNCTION( transliterator_transliterate )
 	/* end argument parsing/validation */
 
 	TRANSLITERATOR_METHOD_FETCH_OBJECT_NO_CHECK;
-	if( to->utrans == nullptr )
+	if( utrans == nullptr )
+	{
+		utrans = to->utrans;
+	}
+	if( utrans == nullptr )
 	{
 		zend_throw_error( nullptr, "Found unconstructed transliterator" );
 		goto cleanup_object;
@@ -384,7 +454,7 @@ U_CFUNC PHP_FUNCTION( transliterator_transliterate )
 			goto cleanup;
 		}
 
-		to->utrans->transliterate( ustr, (int32_t) start,
+		utrans->transliterate( ustr, (int32_t) start,
 			limit == -1 ? ustr.length() : (int32_t) limit );
 
 		if( UNEXPECTED( ustr.isBogus() ) )

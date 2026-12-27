@@ -57,6 +57,7 @@ ZEND_BEGIN_MODULE_GLOBALS(intl)
 	char* default_locale;
 	collator_compare_func_t compare_func;
 	UBreakIterator* grapheme_iterator;
+	HashTable *transliterators; /* ID => icu::Transliterator, kept until the process or thread ends */
 	intl_error g_error;
 	zend_long error_level;
 	bool use_exceptions;
