@@ -4,14 +4,15 @@ Hash: crc32b gives the same result for every length and every way of feeding the
 <?php
 function reference(string $data): string
 {
-    $crc = 0xffffffff;
+    /* Only values that fit into 32-bit integers; the upper half of 64-bit integers is ignored. */
+    $crc = -1;
     for ($i = 0; $i < strlen($data); $i++) {
         $crc ^= ord($data[$i]);
         for ($bit = 0; $bit < 8; $bit++) {
-            $crc = (($crc >> 1) & 0x7fffffff) ^ ($crc & 1 ? 0xedb88320 : 0);
+            $crc = (($crc >> 1) & 0x7fffffff) ^ ($crc & 1 ? -0x12477ce0 /* 0xedb88320 */ : 0);
         }
     }
-    return sprintf('%08x', ~$crc & 0xffffffff);
+    return bin2hex(pack('N', ~$crc));
 }
 
 $data = '';
