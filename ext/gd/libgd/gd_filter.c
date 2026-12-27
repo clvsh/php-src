@@ -493,6 +493,124 @@ gdImageColor(gdImagePtr src, const int red, const int green, const int blue, con
     return 1;
 }
 
+/* The number of pixels handled at once. Loops of a fixed length are what compilers can turn into
+   vector instructions with the usual optimization flags. */
+#define GD_CONVOLUTION_STEP 8
+
+/* The pixel as it looks after copying it to a transparent image */
+static inline int gdConvolutionGetPixel(gdImagePtr src, int x, int y, int direct)
+{
+    const int pxl = direct ? src->tpixels[y][x] : gdImageGetTrueColorPixel(src, x, y);
+    if (pxl == src->transparent) {
+        return gdTrueColorAlpha(0, 0, 0, gdAlphaTransparent);
+    }
+    if (gdTrueColorGetAlpha(pxl) == gdAlphaTransparent) {
+        return pxl == gdAntiAliased ? 0 : gdTrueColorAlpha(0, 0, 0, gdAlphaTransparent);
+    }
+    return pxl;
+}
+
+/* Stores the red, green and blue values of an image row in three lines of the given length, with
+   the first and the last pixel repeated once on each side. */
+static void gdConvolutionReadRow(float *red, int length, gdImagePtr src, int y, int direct)
+{
+    float *green = red + length;
+    float *blue = green + length;
+    const int sx = src->sx;
+    int x;
+
+    for (x = 0; x < sx; x++) {
+        const int pxl = gdConvolutionGetPixel(src, x, y, direct);
+        red[x + 1] = gdTrueColorGetRed(pxl);
+        green[x + 1] = gdTrueColorGetGreen(pxl);
+        blue[x + 1] = gdTrueColorGetBlue(pxl);
+    }
+    red[0] = red[1];
+    green[0] = green[1];
+    blue[0] = blue[1];
+    red[sx + 1] = red[sx];
+    green[sx + 1] = green[sx];
+    blue[sx + 1] = blue[sx];
+}
+
+/* Calculates one channel of GD_CONVOLUTION_STEP pixels. */
+static inline void gdConvolutionStep(int *result, float *const rows[3], int start,
+                                     float filter[3][3], float filter_div, float offset)
+{
+    float sum[GD_CONVOLUTION_STEP] = {0.0f};
+    int i, j, k;
+
+    for (j = 0; j < 3; j++) {
+        for (i = 0; i < 3; i++) {
+            const float *in = rows[j] + start + i;
+            const float factor = filter[j][i];
+            for (k = 0; k < GD_CONVOLUTION_STEP; k++) {
+                sum[k] += in[k] * factor;
+            }
+        }
+    }
+    for (k = 0; k < GD_CONVOLUTION_STEP; k++) {
+        const float value = (sum[k] / filter_div) + offset;
+        /* as gdClampFloatToByte(), NAN becomes 0 */
+        result[k] = (int)(value > 255.0f ? 255.0f : (value > 0.0f ? value : 0.0f));
+    }
+}
+
+static int gdConvolutionTrueColor(gdImagePtr src, float filter[3][3], float filter_div,
+                                  float offset)
+{
+    const int sx = src->sx, sy = src->sy;
+    const int length = sx + 2 + GD_CONVOLUTION_STEP;
+    const int direct = src->cx1 == 0 && src->cy1 == 0 && src->cx2 == sx - 1 && src->cy2 == sy - 1;
+    int x, y, k, store_alpha = -1;
+    float *buffer, *rows[3];
+
+    /* Up to this alpha value, gdImageSetPixel() would only store the color. */
+    if (direct && src->alphaBlendingFlag == gdEffectReplace) {
+        store_alpha = gdAlphaMax;
+    } else if (direct && (src->alphaBlendingFlag == gdEffectAlphaBlend ||
+                          src->alphaBlendingFlag == gdEffectNormal)) {
+        store_alpha = gdAlphaOpaque;
+    }
+
+    /* The original values of the rows above, at and below the current one */
+    buffer = (float *)gdCalloc(length, 3 * 3 * sizeof(float));
+    if (buffer == NULL) {
+        return 0;
+    }
+    for (k = 0; k < 3; k++) {
+        rows[k] = buffer + (size_t)length * 3 * k;
+    }
+    gdConvolutionReadRow(rows[0], length, src, 0, direct);
+    gdConvolutionReadRow(rows[1], length, src, 0, direct);
+
+    for (y = 0; y < sy; y++) {
+        float *const above = rows[0];
+        gdConvolutionReadRow(rows[2], length, src, MIN(y + 1, sy - 1), direct);
+        for (x = 0; x < sx; x += GD_CONVOLUTION_STEP) {
+            const int count = MIN(GD_CONVOLUTION_STEP, sx - x);
+            int red[GD_CONVOLUTION_STEP], green[GD_CONVOLUTION_STEP], blue[GD_CONVOLUTION_STEP];
+            gdConvolutionStep(red, rows, x, filter, filter_div, offset);
+            gdConvolutionStep(green, rows, length + x, filter, filter_div, offset);
+            gdConvolutionStep(blue, rows, 2 * length + x, filter, filter_div, offset);
+            for (k = 0; k < count; k++) {
+                const int alpha = gdTrueColorGetAlpha(gdConvolutionGetPixel(src, x + k, y, direct));
+                const int pxl = gdTrueColorAlpha(red[k], green[k], blue[k], alpha);
+                if (alpha <= store_alpha) {
+                    src->tpixels[y][x + k] = pxl;
+                } else {
+                    gdImageSetPixel(src, x + k, y, pxl);
+                }
+            }
+        }
+        rows[0] = rows[1];
+        rows[1] = rows[2];
+        rows[2] = above;
+    }
+    gdFree(buffer);
+    return 1;
+}
+
 /**
  * Function: gdImageConvolution
  *
@@ -528,6 +646,10 @@ gdImageConvolution(gdImagePtr src, float filter[3][3], float filter_div, float o
 
     if (src == NULL) {
         return 0;
+    }
+
+    if (src->trueColor) {
+        return gdConvolutionTrueColor(src, filter, filter_div, offset);
     }
 
     /* We need the orinal image with each safe neoghb. pixel */
