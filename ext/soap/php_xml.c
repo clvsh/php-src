@@ -319,34 +319,65 @@ xmlNodePtr get_node_with_attribute_ex(xmlNodePtr node, const char *name, const c
 	return NULL;
 }
 
-xmlNodePtr get_node_with_attribute_recursive_ex(xmlNodePtr node, const char *name, const char *name_ns, const char *attribute, const char *value, const char *attr_ns)
+/* Finds the first element in document order that has the given id.
+ * If ns is NULL, the id attribute must not be in any namespace.
+ * If ns is not NULL, the id attribute must be in the specified namespace.
+ * The search continues where the previous one stopped and remembers the ids it
+ * passes, so following all references of a document visits each node only once.
+ * This relies on the document not being modified until reset_id_index(). */
+xmlNodePtr get_node_by_id(xmlDocPtr doc, const char *id, const char *ns)
 {
-	unsigned int depth = 0;
+	soap_id_index *index = &SOAP_GLOBAL(id_index)[ns != NULL];
 
-	while (node != NULL) {
-		if (node_is_equal_ex(node, name, name_ns)) {
-			xmlAttrPtr attr = get_attribute_ex(node->properties, attribute, attr_ns);
-			if (attr != NULL && strcmp((char*)attr->children->content, value) == 0) {
-				return node;
+	if (index->doc != doc) {
+		if (index->doc != NULL) {
+			zend_hash_destroy(&index->nodes);
+		}
+		zend_hash_init(&index->nodes, 0, NULL, NULL, false);
+		index->doc = doc;
+		index->next = doc->children;
+	}
+
+	xmlNodePtr found = zend_hash_str_find_ptr(&index->nodes, id, strlen(id));
+	while (found == NULL && index->next != NULL) {
+		xmlNodePtr node = index->next;
+
+		if (node->type == XML_ELEMENT_NODE) {
+			xmlAttrPtr attr = get_attribute_ex(node->properties, "id", ns);
+			if (attr != NULL) {
+				const char *value = (const char *) attr->children->content;
+				/* Does nothing if an earlier element has the same id. */
+				zend_hash_str_add_ptr(&index->nodes, value, strlen(value), node);
+				if (strcmp(value, id) == 0) {
+					found = node;
+				}
 			}
 		}
+
 		if (node->children != NULL &&
 		    node->type != XML_ENTITY_REF_NODE &&
 		    node->type != XML_DTD_NODE) {
-			node = node->children;
-			depth++;
-			continue;
-		}
-		while (node->next == NULL) {
-			if (depth == 0) {
-				return NULL;
+			index->next = node->children;
+		} else {
+			/* Ends at the document, which has neither a parent nor a next node. */
+			while (node->next == NULL && node->parent != NULL) {
+				node = node->parent;
 			}
-			node = node->parent;
-			depth--;
+			index->next = node->next;
 		}
-		node = node->next;
 	}
-	return NULL;
+	return found;
+}
+
+void reset_id_index(void)
+{
+	for (int i = 0; i < 2; i++) {
+		soap_id_index *index = &SOAP_GLOBAL(id_index)[i];
+		if (index->doc != NULL) {
+			zend_hash_destroy(&index->nodes);
+			index->doc = NULL;
+		}
+	}
 }
 
 /* namespace is either a copy or NULL, value is never NULL and never a copy. */

@@ -3417,7 +3417,7 @@ static xmlNodePtr check_and_resolve_href(xmlNodePtr data)
 		if (href) {
 			/*  Internal href try and find node */
 			if (href->children->content[0] == '#') {
-				xmlNodePtr ret = get_node_with_attribute_recursive(data->doc->children, NULL, "id", (char*)&href->children->content[1]);
+				xmlNodePtr ret = get_node_by_id(data->doc, (char*)&href->children->content[1], NULL);
 				if (!ret) {
 					php_error_docref(NULL, E_ERROR, "Encoding: Unresolved reference '%s'", href->children->content);
 				}
@@ -3438,7 +3438,7 @@ static xmlNodePtr check_and_resolve_href(xmlNodePtr data)
 			} else {
 				id = href->children->content;
 			}
-			ret = get_node_with_attribute_recursive_ex(data->doc->children, NULL, NULL, "id", (char*)id, SOAP_1_2_ENC_NAMESPACE);
+			ret = get_node_by_id(data->doc, (char*)id, SOAP_1_2_ENC_NAMESPACE);
 			if (!ret) {
 				php_error_docref(NULL, E_ERROR, "Encoding: Unresolved reference '%s'", href->children->content);
 			} else if (ret == data) {
@@ -3565,6 +3565,7 @@ static void set_xsi_type(xmlNodePtr node, char *type)
 
 void encode_reset_ns(void)
 {
+	reset_id_index();
 	SOAP_GLOBAL(cur_uniq_ns) = 0;
 	SOAP_GLOBAL(cur_uniq_ref) = 0;
 	SOAP_GLOBAL(decode_depth) = 0;
@@ -3578,6 +3579,7 @@ void encode_reset_ns(void)
 
 void encode_finish(void)
 {
+	reset_id_index();
 	SOAP_GLOBAL(cur_uniq_ns) = 0;
 	SOAP_GLOBAL(cur_uniq_ref) = 0;
 	SOAP_GLOBAL(decode_depth) = 0;

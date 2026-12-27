@@ -508,6 +508,8 @@ PHP_RINIT_FUNCTION(soap)
 	SOAP_GLOBAL(class_map) = NULL;
 	SOAP_GLOBAL(features) = 0;
 	SOAP_GLOBAL(ref_map) = NULL;
+	SOAP_GLOBAL(id_index)[0].doc = NULL;
+	SOAP_GLOBAL(id_index)[1].doc = NULL;
 	return SUCCESS;
 }
 

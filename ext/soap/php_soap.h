@@ -156,6 +156,13 @@ struct _soapService {
 #define WSDL_HEADER_KEEP_PROXY_AUTHORIZATION (1 << 1)
 #define WSDL_HEADER_KEEP_COOKIES (1 << 2)
 
+/* The elements of a document by their id, filled as far as get_node_by_id() had to search. */
+typedef struct {
+	HashTable  nodes;
+	xmlDocPtr  doc;  /* NULL if unused */
+	xmlNodePtr next; /* where the search continues */
+} soap_id_index;
+
 ZEND_BEGIN_MODULE_GLOBALS(soap)
 	HashTable *typemap;
 	int        cur_uniq_ns;
@@ -176,6 +183,7 @@ ZEND_BEGIN_MODULE_GLOBALS(soap)
 	HashTable  wsdl_cache;
 	int        cur_uniq_ref;
 	HashTable *ref_map;
+	soap_id_index id_index[2]; /* id, enc:id */
 	unsigned int decode_depth;
 ZEND_END_MODULE_GLOBALS(soap)
 

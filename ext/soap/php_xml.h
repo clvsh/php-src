@@ -21,7 +21,6 @@
 #define get_node(node, name) get_node_ex(node, name, NULL)
 #define get_node_recursive(node, name) get_node_recursive_ex(node, name, NULL)
 #define get_node_with_attribute(node, name, attr, val) get_node_with_attribute_ex(node, name, NULL, attr, val, NULL)
-#define get_node_with_attribute_recursive(node, name, attr, val) get_node_with_attribute_recursive_ex(node, name, NULL, attr, val, NULL)
 #define node_is_equal(node, name) node_is_equal_ex(node, name, NULL)
 #define attr_is_equal(node, name) attr_is_equal_ex(node, name, NULL)
 
@@ -37,7 +36,8 @@ xmlAttrPtr get_attribute_ex(xmlAttrPtr node, const char *name, const char *ns);
 xmlNodePtr get_node_ex(xmlNodePtr node, const char *name, const char *ns);
 xmlNodePtr get_node_recursive_ex(xmlNodePtr node, const char *name, const char *ns);
 xmlNodePtr get_node_with_attribute_ex(xmlNodePtr node, const char *name, const char *name_ns, const char *attribute, const char *value, const char *attr_ns);
-xmlNodePtr get_node_with_attribute_recursive_ex(xmlNodePtr node, const char *name, const char *name_ns, const char *attribute, const char *value, const char *attr_ns);
+xmlNodePtr get_node_by_id(xmlDocPtr doc, const char *id, const char *ns);
+void reset_id_index(void);
 void parse_namespace(const xmlChar *inval, const char **value, char **namespace);
 
 #define FOREACHNODE(n,c,i)      FOREACHNODEEX(n,c,NULL,i)
