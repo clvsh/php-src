@@ -83,6 +83,87 @@ static bool reference_levdist(const zend_string *string1, const zend_string *str
 }
 /* }}} */
 
+#define LEVDIST_WORD_BITS (SIZEOF_ZEND_LONG * 8)
+
+/* {{{ levdist_unit_cost
+ * Bit-parallel Levenshtein distance for the case that all costs are 1 (Myers 1999, Hyyro 2003).
+ * The rows of the matrix belong to the longer string and are split into blocks of one machine word.
+ * Neighbouring cells differ by at most 1, so two words (pv: +1, mv: -1) hold a column of a block. */
+static bool levdist_unit_cost(const zend_string *string1, const zend_string *string2, zend_long *result)
+{
+	/* The distance is symmetric. Use the shorter string for the columns, which need memory. */
+	if (ZSTR_LEN(string1) < ZSTR_LEN(string2)) {
+		const zend_string *tmp = string1;
+		string1 = string2;
+		string2 = tmp;
+	}
+
+	const unsigned char *s1 = (const unsigned char *) ZSTR_VAL(string1);
+	const unsigned char *s2 = (const unsigned char *) ZSTR_VAL(string2);
+	size_t len1 = ZSTR_LEN(string1), len2 = ZSTR_LEN(string2);
+	zend_long distance = 0;
+
+	if (len2 == 0) {
+		*result = len1;
+		return true;
+	}
+
+	/* Differences between neighbouring cells in the last row of the previous block. Bit 0: +1, bit 1: -1. */
+	uint8_t stack_carry[64], *carry = stack_carry;
+	if (len2 > sizeof(stack_carry)) {
+		carry = femalloc(len2, /* fallible */ true);
+		if (UNEXPECTED(!carry)) {
+			return false;
+		}
+	}
+	/* The first row of the matrix is 0, 1, 2, ... */
+	memset(carry, 1, len2);
+
+	/* The rows of the current block in which a character occurs. */
+	zend_ulong match[256];
+
+	for (size_t start = 0; start < len1; start += LEVDIST_WORD_BITS) {
+		size_t rows = MIN(len1 - start, LEVDIST_WORD_BITS);
+		zend_ulong pv = ~(zend_ulong) 0, mv = 0;
+
+		/* Only the entries for characters of the shorter string are ever used. */
+		for (size_t i = 0; i < len2; i++) {
+			match[s2[i]] = 0;
+		}
+		for (size_t i = 0; i < rows; i++) {
+			match[s1[start + i]] |= (zend_ulong) 1 << i;
+		}
+
+		distance = start + rows;
+		for (size_t i = 0; i < len2; i++) {
+			zend_ulong carry_p = carry[i] & 1, carry_m = carry[i] >> 1;
+			zend_ulong eq = match[s2[i]];
+			zend_ulong xv = eq | mv;
+			eq |= carry_m;
+			zend_ulong xh = (((eq & pv) + pv) ^ pv) | eq;
+			zend_ulong ph = mv | ~(xh | pv);
+			zend_ulong mh = pv & xh;
+
+			uint8_t last_p = (ph >> (rows - 1)) & 1, last_m = (mh >> (rows - 1)) & 1;
+			distance += last_p - last_m;
+			carry[i] = last_p | (last_m << 1);
+
+			ph = (ph << 1) | carry_p;
+			mh = (mh << 1) | carry_m;
+			pv = mh | ~(xv | ph);
+			mv = ph & xv;
+		}
+	}
+
+	if (carry != stack_carry) {
+		efree(carry);
+	}
+
+	*result = distance;
+	return true;
+}
+/* }}} */
+
 /* {{{ Calculate Levenshtein distance between two strings */
 PHP_FUNCTION(levenshtein)
 {
@@ -101,6 +182,12 @@ PHP_FUNCTION(levenshtein)
 	ZEND_PARSE_PARAMETERS_END();
 
 	zend_long distance;
+	if (cost_ins == 1 && cost_rep == 1 && cost_del == 1) {
+		if (UNEXPECTED(!levdist_unit_cost(string1, string2, &distance))) {
+			RETURN_OOM();
+		}
+		RETURN_LONG(distance);
+	}
 	if (UNEXPECTED(!reference_levdist(string1, string2, cost_ins, cost_rep, cost_del, &distance))) {
 		RETURN_OOM();
 	}
