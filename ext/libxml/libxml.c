@@ -1417,6 +1417,22 @@ PHP_LIBXML_API unsigned int php_libxml_decrement_node_ptr(php_libxml_node_object
 	return 0;
 }
 
+PHP_LIBXML_API void php_libxml_release_list_pos(php_libxml_list_pos *pos)
+{
+	php_libxml_node_ptr *node_ptr = pos->node;
+	if (node_ptr) {
+		xmlNodePtr node = node_ptr->node;
+		pos->node = NULL;
+		if (pos->ns) {
+			zend_string_release_ex(pos->ns, false);
+		}
+		if (php_libxml_decrement_node_ptr_ref(node_ptr) == 0) {
+			/* Only frees the node if it's no longer part of a tree. */
+			php_libxml_node_free_resource(node);
+		}
+	}
+}
+
 PHP_LIBXML_API unsigned int php_libxml_increment_doc_ref(php_libxml_node_object *object, xmlDocPtr docp)
 {
 	unsigned int ret_refcount = 0;
@@ -1436,6 +1452,7 @@ PHP_LIBXML_API unsigned int php_libxml_increment_doc_ref(php_libxml_node_object 
 		object->document->handlers = &php_libxml_default_document_handlers;
 		object->document->quirks_mode = PHP_LIBXML_NO_QUIRKS;
 		object->document->read_only_depth = 0;
+		memset(object->document->list_pos, 0, sizeof(object->document->list_pos));
 	}
 
 	return ret_refcount;
@@ -1445,6 +1462,7 @@ PHP_LIBXML_API unsigned int php_libxml_decrement_doc_ref_directly(php_libxml_ref
 {
 	unsigned int ret_refcount = --document->refcount;
 	if (ret_refcount == 0) {
+		php_libxml_drop_list_pos(document);
 		if (document->private_data != NULL) {
 			document->private_data->dtor(document->private_data);
 		}
@@ -1533,6 +1551,10 @@ PHP_LIBXML_API void php_libxml_node_decrement_resource(php_libxml_node_object *o
 		xmlNodePtr nodep = obj_node->node;
 		unsigned int ret_refcount = php_libxml_decrement_node_ptr(object);
 		if (ret_refcount == 0) {
+			if (nodep != NULL && nodep->parent == NULL) {
+				/* The tree is freed, don't keep a part of it. */
+				php_libxml_drop_list_pos(object->document);
+			}
 			php_libxml_node_free_resource(nodep);
 		} else {
 			if (object == obj_node->_private) {

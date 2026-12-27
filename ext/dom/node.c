@@ -644,6 +644,7 @@ zend_result dom_node_prefix_write(dom_object *obj, zval *newval)
 					}
 				}
 
+				php_libxml_drop_list_pos(obj->document);
 				xmlSetNs(nodep, ns);
 			}
 			break;

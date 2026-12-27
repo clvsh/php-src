@@ -105,6 +105,18 @@ typedef enum php_libxml_quirks_mode {
 	PHP_LIBXML_LIMITED_QUIRKS,
 } php_libxml_quirks_mode;
 
+/* Where the last lookup by index in a list of child elements ended, such that the next one can continue there.
+ * It's dropped when elements are added or removed. It holds a reference on the node like an object does:
+ * even if a change isn't signalled, the node can't be freed. */
+typedef struct _php_libxml_list_pos {
+	struct _php_libxml_node_ptr *node; /* NULL if unused */
+	zend_string *ns;
+	bool ns_is_prefix;
+	bool any_name; /* if false, the list consists of the elements with the same name as the node */
+	zend_long index;
+	zend_long count; /* -1 if unknown */
+} php_libxml_list_pos;
+
 typedef struct _php_libxml_ref_obj {
 	void *ptr;
 	libxml_doc_props *doc_props;
@@ -115,6 +127,7 @@ typedef struct _php_libxml_ref_obj {
 	php_libxml_class_type class_type : 8;
 	php_libxml_quirks_mode quirks_mode : 8;
 	unsigned int read_only_depth;
+	php_libxml_list_pos list_pos[2]; /* most recently used first */
 } php_libxml_ref_obj;
 
 typedef struct _php_libxml_node_ptr {
@@ -161,10 +174,21 @@ static zend_always_inline bool php_libxml_is_cache_tag_stale(const php_libxml_ca
 #endif
 }
 
+PHP_LIBXML_API void php_libxml_release_list_pos(php_libxml_list_pos *pos);
+
+static zend_always_inline void php_libxml_drop_list_pos(php_libxml_ref_obj *document)
+{
+	if (document && UNEXPECTED(document->list_pos[0].node)) {
+		php_libxml_release_list_pos(&document->list_pos[0]);
+		php_libxml_release_list_pos(&document->list_pos[1]);
+	}
+}
+
 static zend_always_inline void php_libxml_invalidate_node_list_cache(php_libxml_ref_obj *doc_ptr)
 {
 	if (doc_ptr) {
 		php_libxml_invalidate_cache_tag(&doc_ptr->cache_tag);
+		php_libxml_drop_list_pos(doc_ptr);
 	}
 }
 

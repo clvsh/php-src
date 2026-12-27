@@ -779,6 +779,8 @@ static void dom_element_set_attribute_node_common(INTERNAL_FUNCTION_PARAMETERS, 
 	xmlAddChild(nodep, (xmlNodePtr) attrp);
 	if (!modern) {
 		dom_mark_ids_modified(intern->document);
+		/* May change the namespaces of elements. */
+		php_libxml_drop_list_pos(intern->document);
 		php_dom_reconcile_attribute_namespace_after_insertion(attrp);
 	} else {
 		dom_check_register_attribute_id(attrp, intern->document);
@@ -1004,6 +1006,9 @@ static void dom_set_attribute_ns_legacy(dom_object *intern, xmlNodePtr elemp, ch
 		dom_mark_ids_modified(intern->document);
 
 		if (uri_len > 0) {
+			/* May change the namespaces of elements. */
+			php_libxml_drop_list_pos(intern->document);
+
 			nodep = (xmlNodePtr) xmlHasNsProp(elemp, BAD_CAST localname, BAD_CAST uri);
 			if (nodep != NULL && nodep->type != XML_ATTRIBUTE_DECL) {
 				node_list_unlink(nodep->children);
@@ -1678,6 +1683,7 @@ static bool dom_insert_adjacent_adopt(xmlNodePtr otherp, dom_object *this_intern
 	if (otherp->doc == thisp->doc) {
 		/* php_dom_pre_insert() unlinks the node, but only after validating. */
 		php_libxml_invalidate_node_list_cache_from_doc(otherp->doc);
+		php_libxml_drop_list_pos(this_intern->document);
 		return true;
 	}
 	if (!php_dom_pre_insert_is_valid_before_adopt(this_intern->document, otherp, parent, insertion_point)) {
