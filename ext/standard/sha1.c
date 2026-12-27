@@ -17,6 +17,7 @@
 /* This code is heavily based on the PHP md5 implementation */
 
 #include "sha1.h"
+#include "sha_aarch64.h"
 #include "md5.h"
 
 PHPAPI void make_sha1_digest(char *sha1str, const unsigned char *digest)
@@ -249,11 +250,78 @@ PHPAPI void PHP_SHA1Final(unsigned char digest[20], PHP_SHA1_CTX * context)
 }
 /* }}} */
 
+#ifdef HAVE_AARCH64_SHA
+/* Four rounds. rounds_fn is the instruction for the round function: choose, parity or majority. */
+#define SHA1_ROUNDS_AARCH64(rounds_fn, k, w) do { \
+		uint32_t next_e = vsha1h_u32(vgetq_lane_u32(abcd, 0)); \
+		abcd = rounds_fn(abcd, e, vaddq_u32(w, vdupq_n_u32(k))); \
+		e = next_e; \
+	} while (0)
+
+/* Replaces the oldest four schedule words, w0, with the next four and uses them. */
+#define SHA1_NEXT_ROUNDS_AARCH64(rounds_fn, k, w0, w4, w8, w12) do { \
+		w0 = vsha1su1q_u32(vsha1su0q_u32(w0, w4, w8), w12); \
+		SHA1_ROUNDS_AARCH64(rounds_fn, k, w0); \
+	} while (0)
+
+/* Written from FIPS 180-4 and the instruction descriptions in the Arm Architecture Reference Manual. */
+PHP_AARCH64_TARGET_SHA2
+static void SHA1_Transform_aarch64(uint32_t state[5], const unsigned char block[64])
+{
+	uint32x4_t abcd = vld1q_u32(state);
+	const uint32x4_t initial_abcd = abcd;
+	uint32_t e = state[4];
+
+	uint32x4_t w0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(&block[0])));
+	uint32x4_t w1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(&block[16])));
+	uint32x4_t w2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(&block[32])));
+	uint32x4_t w3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(&block[48])));
+
+	/* Round 1 */
+	SHA1_ROUNDS_AARCH64(vsha1cq_u32, 0x5A827999, w0);
+	SHA1_ROUNDS_AARCH64(vsha1cq_u32, 0x5A827999, w1);
+	SHA1_ROUNDS_AARCH64(vsha1cq_u32, 0x5A827999, w2);
+	SHA1_ROUNDS_AARCH64(vsha1cq_u32, 0x5A827999, w3);
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1cq_u32, 0x5A827999, w0, w1, w2, w3);
+
+	/* Round 2 */
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1pq_u32, 0x6ED9EBA1, w1, w2, w3, w0);
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1pq_u32, 0x6ED9EBA1, w2, w3, w0, w1);
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1pq_u32, 0x6ED9EBA1, w3, w0, w1, w2);
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1pq_u32, 0x6ED9EBA1, w0, w1, w2, w3);
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1pq_u32, 0x6ED9EBA1, w1, w2, w3, w0);
+
+	/* Round 3 */
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1mq_u32, 0x8F1BBCDC, w2, w3, w0, w1);
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1mq_u32, 0x8F1BBCDC, w3, w0, w1, w2);
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1mq_u32, 0x8F1BBCDC, w0, w1, w2, w3);
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1mq_u32, 0x8F1BBCDC, w1, w2, w3, w0);
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1mq_u32, 0x8F1BBCDC, w2, w3, w0, w1);
+
+	/* Round 4 */
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1pq_u32, 0xCA62C1D6, w3, w0, w1, w2);
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1pq_u32, 0xCA62C1D6, w0, w1, w2, w3);
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1pq_u32, 0xCA62C1D6, w1, w2, w3, w0);
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1pq_u32, 0xCA62C1D6, w2, w3, w0, w1);
+	SHA1_NEXT_ROUNDS_AARCH64(vsha1pq_u32, 0xCA62C1D6, w3, w0, w1, w2);
+
+	vst1q_u32(state, vaddq_u32(abcd, initial_abcd));
+	state[4] += e;
+}
+#endif
+
 /* {{{ SHA1Transform
  * SHA1 basic transformation. Transforms state based on block.
  */
 static void SHA1Transform(uint32_t state[5], const unsigned char block[64])
 {
+#ifdef HAVE_AARCH64_SHA
+	if (php_aarch64_sha_features() & PHP_AARCH64_SHA1) {
+		SHA1_Transform_aarch64(state, block);
+		return;
+	}
+#endif
+
 	uint32_t a = state[0], b = state[1], c = state[2];
 	uint32_t d = state[3], e = state[4], x[16], tmp;
 

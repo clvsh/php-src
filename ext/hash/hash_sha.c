@@ -15,6 +15,7 @@
 
 #include "php_hash.h"
 #include "php_hash_sha.h"
+#include "ext/standard/sha_aarch64.h"
 #include "Zend/zend_cpuinfo.h"
 
 static const unsigned char PADDING[128] =
@@ -157,6 +158,54 @@ PHP_HASH_API void PHP_SHA256InitArgs(PHP_SHA256_CTX * context, ZEND_ATTRIBUTE_UN
 }
 /* }}} */
 
+#ifdef HAVE_AARCH64_SHA
+/* Four rounds. SHA256H and SHA256H2 both need the old value of abcd. */
+#define SHA256_ROUNDS_AARCH64(w, i) do { \
+		uint32x4_t wk = vaddq_u32(w, vld1q_u32(&SHA256_K[i])); \
+		uint32x4_t old_abcd = abcd; \
+		abcd = vsha256hq_u32(abcd, efgh, wk); \
+		efgh = vsha256h2q_u32(efgh, old_abcd, wk); \
+	} while (0)
+
+/* Replaces the oldest four schedule words, w0, with the next four. */
+#define SHA256_SCHEDULE_AARCH64(w0, w4, w8, w12) \
+	w0 = vsha256su1q_u32(vsha256su0q_u32(w0, w4), w8, w12)
+
+/* Written from FIPS 180-4 and the instruction descriptions in the Arm Architecture Reference Manual. */
+PHP_AARCH64_TARGET_SHA2
+static void SHA256_Transform_aarch64(uint32_t state[8], const unsigned char block[64])
+{
+	uint32x4_t abcd = vld1q_u32(&state[0]);
+	uint32x4_t efgh = vld1q_u32(&state[4]);
+	const uint32x4_t initial_abcd = abcd;
+	const uint32x4_t initial_efgh = efgh;
+
+	uint32x4_t w0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(&block[0])));
+	uint32x4_t w1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(&block[16])));
+	uint32x4_t w2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(&block[32])));
+	uint32x4_t w3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(&block[48])));
+
+	SHA256_ROUNDS_AARCH64(w0, 0);
+	SHA256_ROUNDS_AARCH64(w1, 4);
+	SHA256_ROUNDS_AARCH64(w2, 8);
+	SHA256_ROUNDS_AARCH64(w3, 12);
+
+	for (int i = 16; i < 64; i += 16) {
+		SHA256_SCHEDULE_AARCH64(w0, w1, w2, w3);
+		SHA256_ROUNDS_AARCH64(w0, i);
+		SHA256_SCHEDULE_AARCH64(w1, w2, w3, w0);
+		SHA256_ROUNDS_AARCH64(w1, i + 4);
+		SHA256_SCHEDULE_AARCH64(w2, w3, w0, w1);
+		SHA256_ROUNDS_AARCH64(w2, i + 8);
+		SHA256_SCHEDULE_AARCH64(w3, w0, w1, w2);
+		SHA256_ROUNDS_AARCH64(w3, i + 12);
+	}
+
+	vst1q_u32(&state[0], vaddq_u32(abcd, initial_abcd));
+	vst1q_u32(&state[4], vaddq_u32(efgh, initial_efgh));
+}
+#endif
+
 /* {{{ SHA256Transform
  * SHA256 basic transformation. Transforms state based on block.
  */
@@ -168,6 +217,11 @@ static void SHA256Transform(uint32_t state[8], const unsigned char block[64])
 #elif defined(PHP_HASH_INTRIN_SHA_RESOLVER)
 	if (zend_cpu_supports(ZEND_CPU_FEATURE_SSSE3) && zend_cpu_supports(ZEND_CPU_FEATURE_SHA)) {
 		SHA256_Transform_shani(state, block);
+		return;
+	}
+#elif defined(HAVE_AARCH64_SHA)
+	if (php_aarch64_sha_features() & PHP_AARCH64_SHA256) {
+		SHA256_Transform_aarch64(state, block);
 		return;
 	}
 #endif
@@ -486,12 +540,76 @@ PHP_HASH_API void PHP_SHA384InitArgs(PHP_SHA384_CTX * context, ZEND_ATTRIBUTE_UN
 }
 /* }}} */
 
+#ifdef HAVE_AARCH64_SHA
+/* Two rounds. Afterwards the new ab, cd, ef, gh are in gh, ab, cd, ef. */
+#define SHA512_ROUNDS_AARCH64(ab, cd, ef, gh, w, i) do { \
+		uint64x2_t wk = vaddq_u64(w, vld1q_u64(&SHA512_K[i])); \
+		uint64x2_t t1 = vsha512hq_u64(vaddq_u64(vextq_u64(wk, wk, 1), gh), \
+			vextq_u64(ef, gh, 1), vextq_u64(cd, ef, 1)); \
+		gh = vsha512h2q_u64(t1, cd, ab); \
+		cd = vaddq_u64(cd, t1); \
+	} while (0)
+
+/* Replaces the oldest two schedule words, w0, with the next two. */
+#define SHA512_SCHEDULE_AARCH64(w0, w2, w8, w10, w14) \
+	w0 = vsha512su1q_u64(vsha512su0q_u64(w0, w2), w14, vextq_u64(w8, w10, 1))
+
+/* Written from FIPS 180-4 and the instruction descriptions in the Arm Architecture Reference Manual. */
+PHP_AARCH64_TARGET_SHA512
+static void SHA512_Transform_aarch64(uint64_t state[8], const unsigned char block[128])
+{
+	uint64x2_t ab = vld1q_u64(&state[0]);
+	uint64x2_t cd = vld1q_u64(&state[2]);
+	uint64x2_t ef = vld1q_u64(&state[4]);
+	uint64x2_t gh = vld1q_u64(&state[6]);
+	const uint64x2_t initial_ab = ab, initial_cd = cd, initial_ef = ef, initial_gh = gh;
+	uint64x2_t w[8];
+
+	for (int i = 0; i < 8; i++) {
+		w[i] = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(&block[16 * i])));
+	}
+
+	for (int i = 0; i < 80; i += 16) {
+		if (i > 0) {
+			SHA512_SCHEDULE_AARCH64(w[0], w[1], w[4], w[5], w[7]);
+			SHA512_SCHEDULE_AARCH64(w[1], w[2], w[5], w[6], w[0]);
+			SHA512_SCHEDULE_AARCH64(w[2], w[3], w[6], w[7], w[1]);
+			SHA512_SCHEDULE_AARCH64(w[3], w[4], w[7], w[0], w[2]);
+			SHA512_SCHEDULE_AARCH64(w[4], w[5], w[0], w[1], w[3]);
+			SHA512_SCHEDULE_AARCH64(w[5], w[6], w[1], w[2], w[4]);
+			SHA512_SCHEDULE_AARCH64(w[6], w[7], w[2], w[3], w[5]);
+			SHA512_SCHEDULE_AARCH64(w[7], w[0], w[3], w[4], w[6]);
+		}
+		SHA512_ROUNDS_AARCH64(ab, cd, ef, gh, w[0], i);
+		SHA512_ROUNDS_AARCH64(gh, ab, cd, ef, w[1], i + 2);
+		SHA512_ROUNDS_AARCH64(ef, gh, ab, cd, w[2], i + 4);
+		SHA512_ROUNDS_AARCH64(cd, ef, gh, ab, w[3], i + 6);
+		SHA512_ROUNDS_AARCH64(ab, cd, ef, gh, w[4], i + 8);
+		SHA512_ROUNDS_AARCH64(gh, ab, cd, ef, w[5], i + 10);
+		SHA512_ROUNDS_AARCH64(ef, gh, ab, cd, w[6], i + 12);
+		SHA512_ROUNDS_AARCH64(cd, ef, gh, ab, w[7], i + 14);
+	}
+
+	vst1q_u64(&state[0], vaddq_u64(ab, initial_ab));
+	vst1q_u64(&state[2], vaddq_u64(cd, initial_cd));
+	vst1q_u64(&state[4], vaddq_u64(ef, initial_ef));
+	vst1q_u64(&state[6], vaddq_u64(gh, initial_gh));
+}
+#endif
+
 /* {{{ SHA512Transform
  * SHA512 basic transformation. Transforms state based on block.
  * SHA384 uses the exact same algorithm
  */
 static void SHA512Transform(uint64_t state[8], const unsigned char block[128])
 {
+#ifdef HAVE_AARCH64_SHA
+	if (php_aarch64_sha_features() & PHP_AARCH64_SHA512) {
+		SHA512_Transform_aarch64(state, block);
+		return;
+	}
+#endif
+
 	uint64_t a = state[0], b = state[1], c = state[2], d = state[3];
 	uint64_t e = state[4], f = state[5], g = state[6], h = state[7];
 	uint64_t x[16], T1, T2, W[80];

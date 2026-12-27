@@ -725,6 +725,54 @@ AS_VAR_IF([php_cv_func___crc32d], [yes],
   [AC_DEFINE([HAVE_AARCH64_CRC32], [1],
     [Define to 1 when aarch64 CRC32 API is available.])])
 
+AC_CACHE_CHECK([for aarch64 SHA intrinsics], [php_cv_have_aarch64_sha],
+[AC_LINK_IFELSE([AC_LANG_SOURCE([[
+#if !defined(__aarch64__) || !defined(__GNUC__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+# error "Only for little-endian aarch64"
+#endif
+#include <arm_neon.h>
+#if defined(__linux__)
+# include <sys/auxv.h>
+static unsigned long features(void) {
+  return getauxval(AT_HWCAP) & (HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_SHA512);
+}
+#elif defined(__APPLE__)
+static unsigned long features(void) { return 0; }
+#else
+# error "No run-time detection for this system"
+#endif
+#ifdef __clang__
+# define TARGET_SHA2 __attribute__((target("sha2")))
+# define TARGET_SHA512 __attribute__((target("sha3")))
+#else
+# define TARGET_SHA2 __attribute__((target("+crypto")))
+# define TARGET_SHA512 __attribute__((target("arch=armv8.2-a+sha3")))
+#endif
+TARGET_SHA2 static void sha2(uint32_t *x) {
+  uint32x4_t v = vld1q_u32(x);
+  vst1q_u32(x, vsha256hq_u32(vsha1cq_u32(v, x[0], v), v, v));
+}
+TARGET_SHA512 static void sha512(uint64_t *x) {
+  uint64x2_t v = vld1q_u64(x);
+  vst1q_u64(x, vsha512hq_u64(v, v, v));
+}
+int main(void) {
+  uint32_t x[4] = {0};
+  uint64_t y[2] = {0};
+  if (features()) {
+    sha2(x);
+    sha512(y);
+  }
+  return 0;
+}
+]])],
+[php_cv_have_aarch64_sha=yes],
+[php_cv_have_aarch64_sha=no])])
+AS_VAR_IF([php_cv_have_aarch64_sha], [yes],
+  [AC_DEFINE([HAVE_AARCH64_SHA], [1],
+    [Define to 1 if the aarch64 SHA-1, SHA-256 and SHA-512 intrinsics can be
+    used in single functions and detected at run time.])])
+
 dnl Check for asm goto support.
 AC_CACHE_CHECK([for asm goto], [php_cv_have__asm_goto],
 [AC_LINK_IFELSE([AC_LANG_PROGRAM([], [
