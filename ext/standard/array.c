@@ -751,7 +751,27 @@ PHP_FUNCTION(krsort)
 /* {{{ Sort an array by key */
 PHP_FUNCTION(ksort)
 {
-	php_sort(INTERNAL_FUNCTION_PARAM_PASSTHRU, php_get_key_compare_func, false);
+	HashTable *array;
+	zend_long sort_type = PHP_SORT_REGULAR;
+
+	ZEND_PARSE_PARAMETERS_START(1, 2)
+		Z_PARAM_ARRAY_HT_EX(array, 0, 1)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(sort_type)
+	ZEND_PARSE_PARAMETERS_END();
+
+	/* The keys of a packed array are always in ascending order. Only skip the sorting itself,
+	 * and leave the array in the same state as zend_array_sort(). */
+	if (sort_type == PHP_SORT_REGULAR && HT_IS_PACKED(array) && zend_hash_num_elements(array) > 1) {
+		zend_hash_packed_to_hash(array);
+		array->nInternalPointer = 0;
+		gc_check_possible_root((zend_refcounted *) array);
+		RETURN_TRUE;
+	}
+
+	zend_array_sort(array, php_get_key_compare_func(sort_type), false);
+
+	RETURN_TRUE;
 }
 /* }}} */
 
