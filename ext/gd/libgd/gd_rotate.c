@@ -2,6 +2,7 @@
 
 #include "gd_intern.h"
 #include <math.h>
+#include <string.h>
 
 /*
  * Rotate function Added on 2003/12
@@ -201,6 +202,52 @@ void gdImageSkewY(gdImagePtr dst, gdImagePtr src, int uCol, int iOffset, double 
     }
 }
 
+#define GD_ROTATE_TILE 32
+
+/* Rotates by 90 degrees, tile by tile. Going row by row would write each pixel to another row of
+   dst, and so to another cache line and often another memory page. Copying by way of a small buffer
+   touches each row only once per tile: image rows can be a power of two apart, and then compete for
+   the same few cache lines. Returns 0 if src is not suitable. */
+static int gdRotateTiles(gdImagePtr dst, gdImagePtr src, int clockwise)
+{
+    int tile[GD_ROTATE_TILE][GD_ROTATE_TILE];
+    int tx, ty, x, y;
+
+    if (!src->trueColor || src->cx1 != 0 || src->cy1 != 0 || src->cx2 != src->sx - 1 ||
+        src->cy2 != src->sy - 1) {
+        return 0;
+    }
+
+    for (ty = 0; ty < src->sy; ty += GD_ROTATE_TILE) {
+        const int h = MIN(GD_ROTATE_TILE, src->sy - ty);
+        const int dst_x = clockwise ? src->sy - ty - h : ty;
+        for (tx = 0; tx < src->sx; tx += GD_ROTATE_TILE) {
+            const int w = MIN(GD_ROTATE_TILE, src->sx - tx);
+            int all = 0;
+            for (y = 0; y < h; y++) {
+                const int *row = &src->tpixels[ty + y][tx];
+                const int i = clockwise ? h - 1 - y : y;
+                for (x = 0; x < w; x++) {
+                    tile[x][i] = row[x];
+                    all |= row[x];
+                }
+            }
+            for (x = 0; x < w; x++) {
+                const int dst_y = clockwise ? tx + x : src->sx - 1 - tx - x;
+                if (all >= 0) {
+                    memcpy(&dst->tpixels[dst_y][dst_x], tile[x], sizeof(int) * h);
+                    continue;
+                }
+                /* negative values are not colors, some have a special meaning */
+                for (y = 0; y < h; y++) {
+                    gdImageSetPixel(dst, dst_x + y, dst_y, tile[x][y]);
+                }
+            }
+        }
+    }
+    return 1;
+}
+
 /* Rotates an image by 90 degrees (counter clockwise) */
 gdImagePtr gdImageRotate90(gdImagePtr src, int ignoretransparent)
 {
@@ -224,6 +271,11 @@ gdImagePtr gdImageRotate90(gdImagePtr src, int ignoretransparent)
         dst->transparent = src->transparent;
 
         gdImagePaletteCopy(dst, src);
+
+        if (gdRotateTiles(dst, src, 0)) {
+            dst->alphaBlendingFlag = old_blendmode;
+            return dst;
+        }
 
         for (uY = 0; uY < src->sy; uY++) {
             for (uX = 0; uX < src->sx; uX++) {
@@ -317,6 +369,11 @@ gdImagePtr gdImageRotate270(gdImagePtr src, int ignoretransparent)
         dst->transparent = src->transparent;
 
         gdImagePaletteCopy(dst, src);
+
+        if (gdRotateTiles(dst, src, 1)) {
+            dst->alphaBlendingFlag = old_blendmode;
+            return dst;
+        }
 
         for (uY = 0; uY < src->sy; uY++) {
             for (uX = 0; uX < src->sx; uX++) {
