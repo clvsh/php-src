@@ -1707,7 +1707,6 @@ PHP_METHOD(ArrayIterator, seek)
 	zend_long opos, position;
 	zval *object = ZEND_THIS;
 	spl_array_object *intern = Z_SPLARRAY_P(object);
-	HashTable *aht = spl_array_get_hash_table(intern);
 	int result;
 
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "l", &position) == FAILURE) {
@@ -1718,7 +1717,14 @@ PHP_METHOD(ArrayIterator, seek)
 
 	if (position >= 0) { /* negative values are not supported */
 		spl_array_rewind(intern);
+		HashTable *aht = spl_array_get_hash_table(intern);
 		result = SUCCESS;
+
+		if (HT_IS_WITHOUT_HOLES(aht) && !spl_array_is_object(intern)) {
+			/* Every slot holds an element, so there is no need to walk to the requested one */
+			*spl_array_get_pos_ptr(aht, intern) = (uint32_t) MIN((zend_ulong) position, aht->nNumUsed);
+			position = 0;
+		}
 
 		while (position-- > 0 && (result = spl_array_next(intern)) == SUCCESS);
 
