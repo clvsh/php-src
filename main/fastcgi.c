@@ -1393,6 +1393,9 @@ int fcgi_accept_request(fcgi_request *req)
 					FCGI_UNLOCK(req->listen_socket);
 
 					client_sa = sa;
+#ifndef _WIN32
+					req->tcp = req->fd >= 0 && (sa.sa.sa_family == AF_INET || sa.sa.sa_family == AF_INET6);
+#endif
 					if (req->fd >= 0 && !fcgi_is_allowed()) {
 						fcgi_log(FCGI_ERROR, "Connection disallowed: IP address '%s' has been dropped.", fcgi_get_last_client_ip());
 						closesocket(req->fd);
