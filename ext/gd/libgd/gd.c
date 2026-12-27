@@ -4,6 +4,7 @@
 #include "gd_errors.h"
 #include "gd_intern.h"
 #include "gdhelpers.h"
+#include <float.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -3427,6 +3428,10 @@ gdImageCopyRotated(gdImagePtr dst, gdImagePtr src, double dstX, double dstY, int
    floating point. TBB */
 #define floor2(exp) ((long)exp)
 
+/* Where float values may keep extra bits, as with the x87 FPU, any change of the code can change the
+   last rounding. Such builds keep the old loop in gdImageCopyResampled(), so that the results stay the
+   same. */
+#if FLT_EVAL_METHOD == 0
 /* The source pixels that one destination coordinate covers on one axis. The first and the last one
    may be covered in part, all others have a weight of 1. */
 typedef struct {
@@ -3498,44 +3503,13 @@ static inline void gdResampleAdd(gdResampleSum *sum, int p, float pcontribution)
     sum->contrib_sum += pcontribution;
 }
 
-/**
- * Function: gdImageCopyResampled
- *
- * Copy a resampled area from an image to another image
- *
- * If the source and destination area differ in size, the area will be resized
- * using bilinear interpolation for truecolor images, and nearest-neighbor
- * interpolation for palette images.
- *
- * Parameters:
- *   dst  - The destination image.
- *   src  - The source image.
- *   dstX - The x-coordinate of the upper left corner to copy to.
- *   dstY - The y-coordinate of the upper left corner to copy to.
- *   srcX - The x-coordinate of the upper left corner to copy from.
- *   srcY - The y-coordinate of the upper left corner to copy from.
- *   dstW - The width of the area to copy to.
- *   dstH - The height of the area to copy to.
- *   srcW - The width of the area to copy from.
- *   srcH - The height of the area to copy from.
- *
- * See also:
- *   - <gdImageCopyResized>
- *   - <gdImageScale>
- */
-BGD_DECLARE(void)
-gdImageCopyResampled(gdImagePtr dst, gdImagePtr src, int dstX, int dstY, int srcX, int srcY,
-                     int dstW, int dstH, int srcW, int srcH)
+/* Resamples to a truecolor image. The area to draw has been clipped to the size of the image. */
+static void gdResampleTrueColor(gdImagePtr dst, gdImagePtr src, int dstX, int dstY, int srcX,
+                                int srcY, int dstW, int dstH, int srcW, int srcH)
 {
     int x, y, direct, store_alpha = -1;
     gdResampleSpan *columns;
-    if (!dst->trueColor) {
-        gdImageCopyResized(dst, src, dstX, dstY, srcX, srcY, dstW, dstH, srcW, srcH);
-        return;
-    }
-    if (!gdImageClipCopyResized(dst, &dstX, &dstY, &dstW, &dstH, &srcX, &srcY, &srcW, &srcH)) {
-        return;
-    }
+
     /* Every row uses the same columns, so work them out only once. */
     columns = (gdResampleSpan *)gdCalloc(dstW, sizeof(gdResampleSpan));
     if (!columns) {
@@ -3620,6 +3594,130 @@ gdImageCopyResampled(gdImagePtr dst, gdImagePtr src, int dstX, int dstY, int src
         }
     }
     gdFree(columns);
+}
+#endif
+
+/**
+ * Function: gdImageCopyResampled
+ *
+ * Copy a resampled area from an image to another image
+ *
+ * If the source and destination area differ in size, the area will be resized
+ * using bilinear interpolation for truecolor images, and nearest-neighbor
+ * interpolation for palette images.
+ *
+ * Parameters:
+ *   dst  - The destination image.
+ *   src  - The source image.
+ *   dstX - The x-coordinate of the upper left corner to copy to.
+ *   dstY - The y-coordinate of the upper left corner to copy to.
+ *   srcX - The x-coordinate of the upper left corner to copy from.
+ *   srcY - The y-coordinate of the upper left corner to copy from.
+ *   dstW - The width of the area to copy to.
+ *   dstH - The height of the area to copy to.
+ *   srcW - The width of the area to copy from.
+ *   srcH - The height of the area to copy from.
+ *
+ * See also:
+ *   - <gdImageCopyResized>
+ *   - <gdImageScale>
+ */
+BGD_DECLARE(void)
+gdImageCopyResampled(gdImagePtr dst, gdImagePtr src, int dstX, int dstY, int srcX, int srcY,
+                     int dstW, int dstH, int srcW, int srcH)
+{
+    if (!dst->trueColor) {
+        gdImageCopyResized(dst, src, dstX, dstY, srcX, srcY, dstW, dstH, srcW, srcH);
+        return;
+    }
+    if (!gdImageClipCopyResized(dst, &dstX, &dstY, &dstW, &dstH, &srcX, &srcY, &srcW, &srcH)) {
+        return;
+    }
+#if FLT_EVAL_METHOD == 0
+    gdResampleTrueColor(dst, src, dstX, dstY, srcX, srcY, dstW, dstH, srcW, srcH);
+#else
+    int x, y;
+    for (y = dstY; (y < dstY + dstH); y++) {
+        for (x = dstX; (x < dstX + dstW); x++) {
+            float sy1, sy2, sx1, sx2;
+            float sx, sy;
+            float spixels = 0.0;
+            float red = 0.0, green = 0.0, blue = 0.0, alpha = 0.0;
+            float alpha_factor, alpha_sum = 0.0, contrib_sum = 0.0;
+            sy1 = ((float)(y - dstY)) * (float)srcH / (float)dstH;
+            sy2 = ((float)(y + 1 - dstY)) * (float)srcH / (float)dstH;
+            sy = sy1;
+            do {
+                float yportion;
+                if (floorf(sy) == floorf(sy1)) {
+                    yportion = 1.0 - (sy - floorf(sy));
+                    if (yportion > sy2 - sy1) {
+                        yportion = sy2 - sy1;
+                    }
+                    sy = floorf(sy);
+                } else if (sy == floorf(sy2)) {
+                    yportion = sy2 - floorf(sy2);
+                } else {
+                    yportion = 1.0;
+                }
+                sx1 = ((float)(x - dstX)) * (float)srcW / dstW;
+                sx2 = ((float)(x + 1 - dstX)) * (float)srcW / dstW;
+                sx = sx1;
+                do {
+                    float xportion;
+                    float pcontribution;
+                    int p;
+                    if (floorf(sx) == floorf(sx1)) {
+                        xportion = 1.0 - (sx - floorf(sx));
+                        if (xportion > sx2 - sx1) {
+                            xportion = sx2 - sx1;
+                        }
+                        sx = floorf(sx);
+                    } else if (sx == floorf(sx2)) {
+                        xportion = sx2 - floorf(sx2);
+                    } else {
+                        xportion = 1.0;
+                    }
+                    pcontribution = xportion * yportion;
+                    p = gdImageGetTrueColorPixel(src, (int)sx + srcX, (int)sy + srcY);
+
+                    alpha_factor = ((gdAlphaMax - gdTrueColorGetAlpha(p))) * pcontribution;
+                    red += gdTrueColorGetRed(p) * alpha_factor;
+                    green += gdTrueColorGetGreen(p) * alpha_factor;
+                    blue += gdTrueColorGetBlue(p) * alpha_factor;
+                    alpha += gdTrueColorGetAlpha(p) * pcontribution;
+                    alpha_sum += alpha_factor;
+                    contrib_sum += pcontribution;
+                    spixels += xportion * yportion;
+                    sx += 1.0;
+                } while (sx < sx2);
+                sy += 1.0f;
+            } while (sy < sy2);
+
+            if (spixels != 0.0) {
+                red /= spixels;
+                green /= spixels;
+                blue /= spixels;
+                alpha /= spixels;
+            }
+            if (alpha_sum != 0.0) {
+                if (contrib_sum != 0.0) {
+                    alpha_sum /= contrib_sum;
+                }
+                red /= alpha_sum;
+                green /= alpha_sum;
+                blue /= alpha_sum;
+            }
+            /* Round up closest next channel value and clamp to max channel value */
+            red = red >= 255.5 ? 255 : red + 0.5;
+            blue = blue >= 255.5 ? 255 : blue + 0.5;
+            green = green >= 255.5 ? 255 : green + 0.5;
+            alpha = alpha >= gdAlphaMax + 0.5 ? gdAlphaMax : alpha + 0.5;
+            gdImageSetPixel(dst, x, y,
+                            gdTrueColorAlpha((int)red, (int)green, (int)blue, (int)alpha));
+        }
+    }
+#endif
 }
 
 /**
