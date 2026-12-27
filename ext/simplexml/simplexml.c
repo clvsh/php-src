@@ -56,8 +56,24 @@ static void php_sxe_iterator_move_forward(zend_object_iterator *iter);
 static void php_sxe_iterator_rewind(zend_object_iterator *iter);
 static zend_result sxe_object_cast_ex(zend_object *readobj, zval *writeobj, int type);
 
-static void sxe_unlink_node(xmlNodePtr node)
+/* Lookups by index only use the remembered positions from this index on. */
+#define SXE_LIST_POS_MIN_INDEX 16
+
+/* Has to be called right after an element was added. */
+static void sxe_element_added(php_sxe_object *sxe, const xmlNode *node)
 {
+	php_libxml_drop_list_pos(sxe->document);
+	if (node) {
+		/* Not necessarily the same document: another object may have moved the node. */
+		php_libxml_invalidate_node_list_cache_from_doc(node->doc);
+	}
+}
+
+static void sxe_unlink_node(php_sxe_object *sxe, xmlNodePtr node)
+{
+	if (node->type == XML_ELEMENT_NODE) {
+		php_libxml_drop_list_pos(sxe->document);
+	}
 	xmlUnlinkNode(node);
 	/* Only destroy the nodes if we have no objects using them anymore.
 	 * Don't assume simplexml owns these. */
@@ -123,9 +139,87 @@ static inline int match_ns(xmlNodePtr node, const zend_string *name, int prefix)
 }
 /* }}} */
 
+static bool sxe_is_list_member(const php_sxe_object *sxe, xmlNodePtr node)
+{
+	return node->type == XML_ELEMENT_NODE && match_ns(node, sxe->iter.nsprefix, sxe->iter.isprefix)
+		&& (sxe->iter.type != SXE_ITER_ELEMENT || xmlStrEqual(node->name, BAD_CAST ZSTR_VAL(sxe->iter.name)));
+}
+
+static bool sxe_is_list_pos_of(const php_libxml_list_pos *pos, const php_sxe_object *sxe)
+{
+	xmlNodePtr node = pos->node ? pos->node->node : NULL;
+
+	return node && node->parent && sxe->node && node->parent == sxe->node->node
+		&& pos->any_name == (sxe->iter.type != SXE_ITER_ELEMENT)
+		&& sxe_is_list_member(sxe, node)
+		&& pos->ns_is_prefix == (bool) sxe->iter.isprefix
+		&& (pos->ns == sxe->iter.nsprefix || (pos->ns && sxe->iter.nsprefix && zend_string_equals(pos->ns, sxe->iter.nsprefix)));
+}
+
+/* Returns the remembered position in the list of elements, or NULL. */
+static php_libxml_list_pos *sxe_find_list_pos(php_sxe_object *sxe)
+{
+	if (!sxe->document || sxe->iter.type == SXE_ITER_ATTRLIST) {
+		return NULL;
+	}
+
+	php_libxml_list_pos *pos = sxe->document->list_pos;
+	if (!sxe_is_list_pos_of(&pos[0], sxe)) {
+		if (!sxe_is_list_pos_of(&pos[1], sxe)) {
+			return NULL;
+		}
+		php_libxml_list_pos tmp = pos[0];
+		pos[0] = pos[1];
+		pos[1] = tmp;
+	}
+
+#if ZEND_DEBUG
+	zend_long index = -1, count = 0;
+	for (xmlNodePtr node = php_sxe_reset_iterator_no_clear_iter_data(sxe, 0); node; node = php_sxe_iterator_fetch(sxe, node->next, 0)) {
+		if (node == pos->node->node) {
+			index = count;
+		}
+		count++;
+	}
+	ZEND_ASSERT(pos->index == index && "a change of the document wasn't signalled");
+	ZEND_ASSERT((pos->count == -1 || pos->count == count) && "a change of the document wasn't signalled");
+#endif
+
+	return pos;
+}
+
+/* pos is the result of sxe_find_list_pos() */
+static php_libxml_list_pos *sxe_remember_list_pos(php_sxe_object *sxe, php_libxml_list_pos *pos, xmlNodePtr node, zend_long index)
+{
+	php_libxml_ref_obj *document = sxe->document;
+	php_libxml_node_object ref = {0};
+
+	/* Another object may have moved the node to another document. */
+	if (node->parent->type != XML_ELEMENT_NODE || node->doc != document->ptr) {
+		return NULL;
+	}
+
+	php_libxml_increment_node_ptr(&ref, node, NULL);
+	if (pos) {
+		php_libxml_decrement_node_ptr_ref(pos->node);
+	} else {
+		pos = document->list_pos;
+		php_libxml_release_list_pos(&pos[1]);
+		pos[1] = pos[0];
+		pos->ns = sxe->iter.nsprefix ? zend_string_copy(sxe->iter.nsprefix) : NULL;
+		pos->ns_is_prefix = sxe->iter.isprefix;
+		pos->any_name = sxe->iter.type != SXE_ITER_ELEMENT;
+		pos->count = -1;
+	}
+	pos->node = ref.node;
+	pos->index = index;
+	return pos;
+}
+
 static xmlNodePtr sxe_get_element_by_offset(php_sxe_object *sxe, zend_long offset, xmlNodePtr node, zend_long *cnt) /* {{{ */
 {
 	zend_long nodendx = 0;
+	php_libxml_list_pos *pos = NULL;
 
 	if (sxe->iter.type == SXE_ITER_NONE) {
 		if (offset == 0) {
@@ -135,6 +229,17 @@ static xmlNodePtr sxe_get_element_by_offset(php_sxe_object *sxe, zend_long offse
 			return node;
 		} else {
 			return NULL;
+		}
+	}
+	if (offset >= SXE_LIST_POS_MIN_INDEX) {
+		pos = sxe_find_list_pos(sxe);
+		if (pos && pos->index / 2 <= offset) {
+			node = pos->node->node;
+			nodendx = pos->index;
+			while (node && nodendx > offset) {
+				node = node->prev;
+				nodendx -= node && sxe_is_list_member(sxe, node);
+			}
 		}
 	}
 	while (node && (offset < 0 || nodendx <= offset)) {
@@ -152,6 +257,9 @@ static xmlNodePtr sxe_get_element_by_offset(php_sxe_object *sxe, zend_long offse
 
 	if (cnt) {
 		*cnt = nodendx;
+	}
+	if (node && offset >= SXE_LIST_POS_MIN_INDEX) {
+		sxe_remember_list_pos(sxe, pos, node, offset);
 	}
 
 	return node;
@@ -325,6 +433,7 @@ long_dim:
 					}
 					if (appendable && (!member || Z_LVAL_P(member) >= 0)) {
 						node = xmlNewTextChild(mynode->parent, mynode->ns, mynode->name, NULL);
+						sxe_element_added(sxe, node);
 						node_as_zval(sxe, node, rv, SXE_ITER_NONE, NULL, sxe->iter.nsprefix, sxe->iter.isprefix);
 					}
 				}
@@ -467,6 +576,7 @@ long_dim:
 		}
 		if (access_mode == SXE_ACCESS_ATTRIBS && !node && sxe->iter.type == SXE_ITER_ELEMENT) {
 			node = xmlNewChild(mynode, mynode->ns, BAD_CAST ZSTR_VAL(sxe->iter.name), NULL);
+			sxe_element_added(sxe, node);
 			attr = node->properties;
 		}
 	}
@@ -573,7 +683,7 @@ next_iter:
 			}
 			if (value_str) {
 				while ((tempnode = (xmlNodePtr) newnode->children)) {
-					sxe_unlink_node(tempnode);
+					sxe_unlink_node(sxe, tempnode);
 				}
 				change_node_zval(newnode, value_str);
 			}
@@ -584,11 +694,13 @@ next_iter:
 			if (!node) {
 				if (!member || Z_TYPE_P(member) == IS_LONG) {
 					newnode = xmlNewTextChild(mynode->parent, mynode->ns, mynode->name, value_str ? (xmlChar *)ZSTR_VAL(value_str) : NULL);
+					sxe_element_added(sxe, newnode);
 				} else {
 					/* Note: we cannot set the namespace here unconditionally because the parent may be a document.
 					 * Passing NULL will let libxml decide to either inherit the namespace or not set one at all,
 					 * depending on whether the parent is an element. */
 					newnode = xmlNewTextChild(mynode, NULL, (xmlChar *)Z_STRVAL_P(member), value_str ? (xmlChar *)ZSTR_VAL(value_str) : NULL);
+					sxe_element_added(sxe, newnode);
 				}
 			} else if (!member || Z_TYPE_P(member) == IS_LONG) {
 				if (member && (Z_LVAL_P(member) < 0 || cnt < Z_LVAL_P(member))) {
@@ -598,6 +710,7 @@ next_iter:
 					value = &EG(error_zval);
 				} else {
 					newnode = xmlNewTextChild(mynode->parent, mynode->ns, mynode->name, value_str ? (xmlChar *)ZSTR_VAL(value_str) : NULL);
+					sxe_element_added(sxe, newnode);
 				}
 			}
 		} else {
@@ -856,7 +969,7 @@ static void sxe_prop_dim_delete(zend_object *object, zval *member, sxe_access_mo
 				while (attr && nodendx <= Z_LVAL_P(member)) {
 					if ((!test || xmlStrEqual(attr->name, BAD_CAST ZSTR_VAL(sxe->iter.name))) && match_ns((xmlNodePtr) attr, sxe->iter.nsprefix, sxe->iter.isprefix)) {
 						if (nodendx == Z_LVAL_P(member)) {
-							sxe_unlink_node((xmlNodePtr) attr);
+							sxe_unlink_node(sxe, (xmlNodePtr) attr);
 							break;
 						}
 						nodendx++;
@@ -867,7 +980,7 @@ static void sxe_prop_dim_delete(zend_object *object, zval *member, sxe_access_mo
 				while (attr) {
 					anext = attr->next;
 					if ((!test || xmlStrEqual(attr->name, BAD_CAST ZSTR_VAL(sxe->iter.name))) && xmlStrEqual(attr->name, (xmlChar *)Z_STRVAL_P(member)) && match_ns((xmlNodePtr) attr, sxe->iter.nsprefix, sxe->iter.isprefix)) {
-						sxe_unlink_node((xmlNodePtr) attr);
+						sxe_unlink_node(sxe, (xmlNodePtr) attr);
 						break;
 					}
 					attr = anext;
@@ -880,7 +993,7 @@ static void sxe_prop_dim_delete(zend_object *object, zval *member, sxe_access_mo
 				}
 				node = sxe_get_element_by_offset(sxe, Z_LVAL_P(member), node, NULL);
 				if (node) {
-					sxe_unlink_node(node);
+					sxe_unlink_node(sxe, node);
 				}
 			} else {
 				node = node->children;
@@ -890,7 +1003,7 @@ static void sxe_prop_dim_delete(zend_object *object, zval *member, sxe_access_mo
 					SKIP_TEXT(node);
 
 					if (xmlStrEqual(node->name, (xmlChar *)Z_STRVAL_P(member)) && match_ns(node, sxe->iter.nsprefix, sxe->iter.isprefix)) {
-						sxe_unlink_node(node);
+						sxe_unlink_node(sxe, node);
 					}
 
 next_iter:
@@ -1776,6 +1889,7 @@ PHP_METHOD(SimpleXMLElement, addChild)
 	}
 
 	newnode = xmlNewChild(node, NULL, localname, (xmlChar *)value);
+	sxe_element_added(sxe, newnode);
 
 	if (nsuri != NULL) {
 		if (nsuri_len == 0) {
@@ -1993,13 +2107,30 @@ PHP_METHOD(SimpleXMLElement, __toString)
 
 static zend_long php_sxe_count_elements_helper(php_sxe_object *sxe) /* {{{ */
 {
+	php_libxml_list_pos *pos = NULL;
 	zend_long count = 0;
-	xmlNodePtr node = php_sxe_reset_iterator_no_clear_iter_data(sxe, 0);
+	xmlNodePtr first = php_sxe_reset_iterator_no_clear_iter_data(sxe, 0);
+	xmlNodePtr node = first;
 
 	while (node)
 	{
 		count++;
+		if (count == SXE_LIST_POS_MIN_INDEX) {
+			pos = sxe_find_list_pos(sxe);
+			if (pos && pos->count >= 0) {
+				return pos->count;
+			}
+		}
 		node = php_sxe_iterator_fetch(sxe, node->next, 0);
+	}
+
+	if (count > SXE_LIST_POS_MIN_INDEX && sxe->iter.type != SXE_ITER_ATTRLIST) {
+		if (!pos) {
+			pos = sxe_remember_list_pos(sxe, NULL, first, 0);
+		}
+		if (pos) {
+			pos->count = count;
+		}
 	}
 
 	return count;

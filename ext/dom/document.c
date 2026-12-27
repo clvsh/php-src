@@ -1159,6 +1159,11 @@ bool php_dom_adopt_node(xmlNodePtr nodep, dom_object *dom_object_new_document, x
 	xmlDocPtr old_doc = nodep->doc;
 
 	php_libxml_invalidate_node_list_cache_from_doc(old_doc);
+	dom_object *old_object = php_dom_object_get_data(nodep);
+	if (old_object != NULL) {
+		/* The old document doesn't necessarily have a document object. */
+		php_libxml_drop_list_pos(old_object->document);
+	}
 	if (old_doc != new_document) {
 		php_libxml_invalidate_node_list_cache(dom_object_new_document->document);
 
@@ -1759,6 +1764,7 @@ static void dom_xinclude_strip_fallback_references(const xmlNode *basep)
 
 static int dom_perform_xinclude(xmlDocPtr docp, dom_object *intern, zend_long flags)
 {
+	php_libxml_drop_list_pos(intern->document);
 	dom_xinclude_strip_fallback_references((const xmlNode *) docp);
 
 	flags |= XML_PARSE_NOXINCNODE;
@@ -2220,6 +2226,8 @@ PHP_METHOD(DOMDocument, saveHTMLFile)
 
 	libxml_doc_props const* doc_props = dom_get_doc_props_read_only(intern->document);
 	format = doc_props->formatoutput;
+	/* May add a meta element. */
+	php_libxml_drop_list_pos(intern->document);
 	bytes = htmlSaveFileFormat(file, docp, encoding, format);
 
 	if (bytes == -1) {

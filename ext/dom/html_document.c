@@ -1701,6 +1701,8 @@ zend_result dom_html_document_title_write(dom_object *obj, zval *newval)
 		return SUCCESS;
 	}
 
+	php_libxml_drop_list_pos(obj->document);
+
 	/* If the document element is an SVG svg element */
 	if (php_dom_ns_is_fast(root, php_dom_ns_is_svg_magic_token) && xmlStrEqual(root->name, BAD_CAST "svg")) {
 		/* 1. If there is an SVG title element that is a child of the document element, let element be the first such element. */
