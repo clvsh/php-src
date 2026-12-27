@@ -375,22 +375,24 @@ ZEND_API zend_string *zend_strpprintf_unchecked(size_t max_len, const char *form
 
 static void zend_print_zval_r_to_buf(smart_str *buf, zval *expr, int indent);
 
+static zend_always_inline void print_indent(smart_str *buf, int indent)
+{
+	if (indent > 0) {
+		memset(smart_str_extend(buf, indent), ' ', indent);
+	}
+}
+
 static void print_hash(smart_str *buf, HashTable *ht, int indent, bool is_object) /* {{{ */
 {
 	zval *tmp;
 	zend_string *string_key;
 	zend_ulong num_key;
-	int i;
 
-	for (i = 0; i < indent; i++) {
-		smart_str_appendc(buf, ' ');
-	}
+	print_indent(buf, indent);
 	smart_str_appends(buf, "(\n");
 	indent += PRINT_ZVAL_INDENT;
 	ZEND_HASH_FOREACH_KEY_VAL_IND(ht, num_key, string_key, tmp) {
-		for (i = 0; i < indent; i++) {
-			smart_str_appendc(buf, ' ');
-		}
+		print_indent(buf, indent);
 		smart_str_appendc(buf, '[');
 		if (string_key) {
 			if (is_object) {
@@ -419,9 +421,7 @@ static void print_hash(smart_str *buf, HashTable *ht, int indent, bool is_object
 		smart_str_appends(buf, "\n");
 	} ZEND_HASH_FOREACH_END();
 	indent -= PRINT_ZVAL_INDENT;
-	for (i = 0; i < indent; i++) {
-		smart_str_appendc(buf, ' ');
-	}
+	print_indent(buf, indent);
 	smart_str_appends(buf, ")\n");
 }
 /* }}} */
