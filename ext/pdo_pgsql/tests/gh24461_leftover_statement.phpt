@@ -22,6 +22,7 @@ $pdo1 = PDOTest::test_factory(__DIR__ . '/common.phpt', HoldingPDO::class);
 $pid1 = (int) $pdo1->query('SELECT pg_backend_pid()')->fetchColumn();
 $pdo1->stmt = $pdo1->prepare("SELECT 'gh24461'");
 $pdo1->stmt->execute();
+$pdo1->stmt->execute(); // prepares the statement on the server
 
 unset($pdo1);
 var_dump(gc_collect_cycles() > 0);

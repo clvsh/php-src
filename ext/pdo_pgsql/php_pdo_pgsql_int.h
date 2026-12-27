@@ -71,6 +71,7 @@ struct pdo_pgsql_stmt {
 	int                     current_row;
 	zend_long chunk_size;
 	bool is_prepared;
+	bool was_executed; /* at least once with success; closeCursor() doesn't reset it */
 	bool is_cursor_declared;
 	bool is_unbuffered;
 	bool is_running_unbuffered;

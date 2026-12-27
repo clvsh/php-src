@@ -20,6 +20,7 @@ $pid1 = (int) $pdo->query('SELECT pg_backend_pid()')->fetchColumn();
 $pdo->beginTransaction();
 $stmt = $pdo->prepare("SELECT 'gh24461_aborted'");
 $stmt->execute();
+$stmt->execute(); // prepares the statement on the server
 try {
     $pdo->exec('SELECT 1/0');
 } catch (PDOException $e) {

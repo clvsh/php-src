@@ -268,12 +268,43 @@ static int pgsql_stmt_dtor(pdo_stmt_t *stmt)
 	return 1;
 }
 
+/* Whether the current result has other columns than the ones PDO has a description of */
+static bool pgsql_stmt_columns_changed(pdo_stmt_t *stmt)
+{
+	pdo_pgsql_stmt *S = (pdo_pgsql_stmt*)stmt->driver_data;
+
+	if (!stmt->columns || stmt->column_count != PQnfields(S->result)) {
+		return true;
+	}
+
+	for (int i = 0; i < stmt->column_count; i++) {
+		const struct pdo_column_data *col = &stmt->columns[i];
+		const char *name = PQfname(S->result, i);
+
+		if (S->cols[i].pgsql_type != PQftype(S->result, i)
+				|| col->maxlen != PQfsize(S->result, i)
+				|| col->precision != (zend_ulong) PQfmod(S->result, i)) {
+			return true;
+		}
+
+		/* PDO::ATTR_CASE applies to the described name only */
+		if (stmt->dbh->desired_case == PDO_CASE_NATURAL
+				? strcmp(ZSTR_VAL(col->name), name) != 0
+				: zend_binary_strcasecmp(ZSTR_VAL(col->name), ZSTR_LEN(col->name), name, strlen(name)) != 0) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 static int pgsql_stmt_execute(pdo_stmt_t *stmt)
 {
 	pdo_pgsql_stmt *S = (pdo_pgsql_stmt*)stmt->driver_data;
 	pdo_pgsql_db_handle *H = S->H;
 	ExecStatusType status;
 	int dispatch_result = 1;
+	bool newly_prepared = false;
 
 	bool in_trans = stmt->dbh->methods->in_transaction(stmt->dbh);
 
@@ -333,10 +364,13 @@ static int pgsql_stmt_execute(pdo_stmt_t *stmt)
 		spprintf(&q, 0, "FETCH FORWARD 0 FROM %s", S->cursor_name);
 		S->result = PQexec(H->server, q);
 		efree(q);
-	} else if (S->stmt_name) {
-		/* using a prepared statement */
+	} else if (S->stmt_name && (S->is_prepared || S->was_executed || S->is_unbuffered)) {
+		/* using a prepared statement, but in buffered mode only from the second execution on:
+		 * the first one goes through PQexecParams() below, so that a statement which is
+		 * executed once takes one round trip instead of three (prepare, execute, close) */
 
 		if (!S->is_prepared) {
+			newly_prepared = true;
 stmt_retry:
 			/* we deferred the prepare until now, because we didn't
 			 * know anything about the parameter types; now we do */
@@ -458,7 +492,25 @@ stmt_retry:
 
 	if (!pgsql_result_status_ok(status)) {
 		pdo_pgsql_error_stmt(stmt, status, pdo_pgsql_sqlstate(S->result));
+		if (S->stmt_name && !S->is_prepared) {
+			/* A COPY keeps the connection busy, and there is no prepared statement whose
+			 * close would end that: do it here */
+			S->is_running_unbuffered = true;
+			pgsql_stmt_finish(S, 0);
+		}
 		return 0;
+	}
+
+	S->was_executed = true;
+
+	if (newly_prepared && S->cols && pgsql_stmt_columns_changed(stmt)) {
+		/* The server only rejects a changed result type for a statement it has prepared. DDL
+		 * before that, e.g. between the first and the second execution of a SELECT *, isn't
+		 * noticed: drop the old description, PDO makes a new one if executed is 0 */
+		efree(S->cols);
+		S->cols = NULL;
+		php_pdo_stmt_set_column_count(stmt, -1); /* never the old count: always resets */
+		stmt->executed = 0;
 	}
 
 	stmt->column_count = (int) PQnfields(S->result);
