@@ -163,6 +163,11 @@ static const timelib_tz_lookup_table timelib_timezone_utc[] = {
 	{ "utc", 0, 0, "UTC" },
 };
 
+/* The same as the "z" row in timezonemap.h */
+static const timelib_tz_lookup_table timelib_timezone_zulu[] = {
+	{ "z", 0, 0, NULL },
+};
+
 #if defined(_POSIX_TZNAME_MAX)
 /* Solaris exposes _POSIX_TZNAME_MAX = 3 unless _XPG6 is defined.
  * That is too small for real-world timezone abbreviations ("EDT", "CEST", ...).
@@ -821,16 +826,22 @@ static void timelib_set_relative(const char **ptr, timelib_sll amount, int behav
 
 static const timelib_tz_lookup_table* abbr_search(const char *word, timelib_long gmtoffset, int isdst)
 {
-	int first_found = 0;
+	int first_found = 0, first;
 	const timelib_tz_lookup_table  *tp, *first_found_elem = NULL;
 	const timelib_tz_lookup_table  *fmp;
 
 	if (timelib_strcasecmp("utc", word) == 0 || timelib_strcasecmp("gmt", word) == 0) {
 		return timelib_timezone_utc;
 	}
+	/* "Z", as in ISO 8601 and RFC 3339, is by far the most common abbreviation */
+	if ((word[0] == 'Z' || word[0] == 'z') && word[1] == '\0') {
+		return timelib_timezone_zulu;
+	}
 
+	first = word[0] >= 'A' && word[0] <= 'Z' ? word[0] + ('a' - 'A') : word[0];
 	for (tp = timelib_timezone_lookup; tp->name; tp++) {
-		if (timelib_strcasecmp(word, tp->name) == 0) {
+		/* All names in the table are in lower case */
+		if (tp->name[0] == first && timelib_strcasecmp(word, tp->name) == 0) {
 			if (!first_found) {
 				first_found = 1;
 				first_found_elem = tp;
