@@ -995,7 +995,7 @@ stream_complete:
 ZEND_EXTERN_MODULE_GLOBALS(openssl)
 
 typedef struct _php_openssl_cafile_t {
-	STACK_OF(X509_INFO) *objects;
+	STACK_OF(X509_INFO) *objects; /* NULL if OpenSSL has to load the file */
 	size_t size;
 	char contents[1];
 } php_openssl_cafile_t;
@@ -1045,19 +1045,11 @@ static php_openssl_cafile_t *php_openssl_cafile_read(const char *path) /* {{{ */
 }
 /* }}} */
 
-static bool php_openssl_cafile_parse(php_openssl_cafile_t *file) /* {{{ */
+static void php_openssl_cafile_parse(php_openssl_cafile_t *file) /* {{{ */
 {
-	/* OpenSSL cuts the lines of a file at a NUL byte, but not those of a memory buffer.
-	 * Private keys do not belong in here and must not stay in memory. */
-	if (memchr(file->contents, '\0', file->size)
-			|| zend_memnstr(file->contents, ZEND_STRL("PRIVATE KEY"), file->contents + file->size)
-			|| ERR_peek_error() != 0) {
-		return false;
-	}
-
 	BIO *in = BIO_new_mem_buf(file->contents, (int) file->size);
 	if (in == NULL) {
-		return false;
+		return;
 	}
 
 	file->objects = PEM_X509_INFO_read_bio(in, NULL, NULL, "");
@@ -1073,10 +1065,11 @@ static bool php_openssl_cafile_parse(php_openssl_cafile_t *file) /* {{{ */
 	}
 
 	/* If there was any error, let OpenSSL load the file and report it */
-	bool usable = ERR_peek_error() == 0 && sk_X509_INFO_num(file->objects) > 0;
+	if (ERR_peek_error() != 0 || sk_X509_INFO_num(file->objects) <= 0) {
+		sk_X509_INFO_pop_free(file->objects, X509_INFO_free);
+		file->objects = NULL;
+	}
 	ERR_clear_error();
-
-	return usable;
 }
 /* }}} */
 
@@ -1103,10 +1096,16 @@ static const php_openssl_cafile_t *php_openssl_cafile_get(const char *path) /* {
 		zend_hash_str_del(cafiles, path, path_len);
 	}
 
-	if (!php_openssl_cafile_parse(file)) {
+	/* OpenSSL cuts the lines of a file at a NUL byte, but not those of a memory buffer.
+	 * Private keys do not belong in here and must not stay in memory. */
+	if (memchr(file->contents, '\0', file->size)
+			|| zend_memnstr(file->contents, ZEND_STRL("PRIVATE KEY"), file->contents + file->size)
+			|| ERR_peek_error() != 0) {
 		php_openssl_cafile_free(file);
 		return NULL;
 	}
+
+	php_openssl_cafile_parse(file);
 
 	if (zend_hash_num_elements(cafiles) >= PHP_OPENSSL_CAFILE_CACHE_ENTRIES) {
 		zend_string *oldest;
@@ -1127,7 +1126,7 @@ static bool php_openssl_add_cafile(SSL_CTX *ctx, const char *path) /* {{{ */
 	const php_openssl_cafile_t *file = php_openssl_cafile_get(path);
 	X509_STORE *store = SSL_CTX_get_cert_store(ctx);
 
-	if (file == NULL) {
+	if (file == NULL || file->objects == NULL) {
 		return false;
 	}
 
