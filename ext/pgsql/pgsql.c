@@ -1656,11 +1656,61 @@ static inline bool is_valid_oid_string(zend_string *oid, Oid *return_oid)
 	return ZSTR_VAL(oid) + ZSTR_LEN(oid) == end_ptr;
 }
 
+/* The OIDs of built-in types are the same on every server, see src/include/catalog/pg_type.dat in PostgreSQL. */
+static const char *get_builtin_type_name(Oid oid)
+{
+	switch (oid) {
+		case 16: return "bool";
+		case 17: return "bytea";
+		case 18: return "char";
+		case 19: return "name";
+		case 20: return "int8";
+		case 21: return "int2";
+		case 23: return "int4";
+		case 25: return "text";
+		case 26: return "oid";
+		case 114: return "json";
+		case 142: return "xml";
+		case 600: return "point";
+		case 650: return "cidr";
+		case 700: return "float4";
+		case 701: return "float8";
+		case 790: return "money";
+		case 829: return "macaddr";
+		case 869: return "inet";
+		case 1042: return "bpchar";
+		case 1043: return "varchar";
+		case 1082: return "date";
+		case 1083: return "time";
+		case 1114: return "timestamp";
+		case 1184: return "timestamptz";
+		case 1186: return "interval";
+		case 1266: return "timetz";
+		case 1560: return "bit";
+		case 1562: return "varbit";
+		case 1700: return "numeric";
+		case 2205: return "regclass";
+		case 2950: return "uuid";
+		case 3614: return "tsvector";
+		case 3615: return "tsquery";
+		case 3802: return "jsonb";
+		default: return NULL;
+	}
+}
+
 static zend_string *get_field_name(PGconn *pgsql, Oid oid)
 {
 	zend_string *ret = zend_hash_index_find_ptr(&PGG(field_oids), oid);
 	if (ret) {
 		zend_string_addref(ret);
+		return ret;
+	}
+
+	/* Avoid downloading pg_type, which has a few rows for every table, for the common types */
+	const char *builtin_name = get_builtin_type_name(oid);
+	if (builtin_name) {
+		ret = zend_string_init(builtin_name, strlen(builtin_name), 0);
+		zend_hash_index_add_new_ptr(&PGG(field_oids), oid, zend_string_copy(ret));
 		return ret;
 	}
 
@@ -1696,7 +1746,8 @@ static zend_string *get_field_name(PGconn *pgsql, Oid oid)
 	}
 
 	PQclear(result);
-	return ret;
+	/* The type may have been dropped since the query ran */
+	return ret ? ret : ZSTR_EMPTY_ALLOC();
 }
 
 /* Returns the name of the table field belongs to, or table's oid if oid_only is true */
