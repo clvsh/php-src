@@ -35,6 +35,7 @@
 
 #ifdef HAVE_VALGRIND
 # include <valgrind/valgrind.h>
+# include <valgrind/memcheck.h>
 #endif
 
 #ifdef ZEND_FIBER_UCONTEXT
@@ -185,6 +186,19 @@ static zend_function zend_fiber_function = { ZEND_INTERNAL_FUNCTION };
 
 ZEND_TLS uint32_t zend_fiber_switch_blocking = 0;
 
+/* Mapping a stack and faulting in its pages takes far longer than running a short fiber, so some stacks of finished
+ * fibers are kept until the end of the request. A used shadow stack can't be started again, so those are not kept. */
+#if !defined(ZEND_WIN32) && (defined(ZEND_FIBER_UCONTEXT) || !BOOST_CONTEXT_SHADOW_STACK)
+# define ZEND_FIBER_STACK_CACHE_SIZE 32
+/* How much of a cached stack may stay in memory */
+# define ZEND_FIBER_STACK_CACHE_RESIDENT_SIZE (64 * 1024)
+/* Upper bound of what make_fcontext() reserves at the top of a stack (352 bytes on sparc64) */
+# define ZEND_FIBER_CONTEXT_DATA_SIZE 512
+
+ZEND_TLS zend_fiber_stack *zend_fiber_stack_cache[ZEND_FIBER_STACK_CACHE_SIZE];
+ZEND_TLS uint32_t zend_fiber_stack_cache_count = 0;
+#endif
+
 #define ZEND_FIBER_DEFAULT_PAGE_SIZE 4096
 
 static size_t zend_fiber_get_page_size(void)
@@ -333,6 +347,65 @@ static void zend_fiber_stack_free(zend_fiber_stack *stack)
 	efree(stack);
 }
 
+static zend_fiber_stack *zend_fiber_stack_acquire(size_t size)
+{
+#ifdef ZEND_FIBER_STACK_CACHE_SIZE
+	const size_t page_size = zend_fiber_get_page_size();
+	const size_t stack_size = (size + page_size - 1) / page_size * page_size;
+
+	while (zend_fiber_stack_cache_count > 0) {
+		zend_fiber_stack *stack = zend_fiber_stack_cache[--zend_fiber_stack_cache_count];
+
+# ifdef __SANITIZE_ADDRESS__
+		ASAN_UNPOISON_MEMORY_REGION(stack->pointer, stack->size);
+# endif
+
+		if (EXPECTED(stack->size == stack_size)) {
+# ifndef ZEND_FIBER_UCONTEXT
+			/* make_fcontext() doesn't set every register, the rest are read from the top of the stack. They have to
+			 * be zero as on a new stack: a zero frame pointer ends the backtraces of profilers. */
+			void *context_data = (char *) stack->pointer + stack_size - ZEND_FIBER_CONTEXT_DATA_SIZE;
+#  ifdef VALGRIND_MAKE_MEM_UNDEFINED
+			/* Valgrind takes the part below the last stack pointer for freed */
+			VALGRIND_MAKE_MEM_UNDEFINED(context_data, ZEND_FIBER_CONTEXT_DATA_SIZE);
+#  endif
+			memset(context_data, 0, ZEND_FIBER_CONTEXT_DATA_SIZE);
+# endif
+			return stack;
+		}
+
+		/* Left over from before a change of fiber.stack_size */
+		zend_fiber_stack_free(stack);
+	}
+#endif
+
+	return zend_fiber_stack_allocate(size);
+}
+
+static void zend_fiber_stack_release(zend_fiber_stack *stack)
+{
+#ifdef ZEND_FIBER_STACK_CACHE_SIZE
+	if (EXPECTED(zend_fiber_stack_cache_count < ZEND_FIBER_STACK_CACHE_SIZE)) {
+# ifdef __linux__
+		/* Give back the memory of a deeply used stack. Other systems treat this as a hint only. */
+		if (stack->size > ZEND_FIBER_STACK_CACHE_RESIDENT_SIZE) {
+			(void) madvise(stack->pointer, stack->size - ZEND_FIBER_STACK_CACHE_RESIDENT_SIZE, MADV_DONTNEED);
+		}
+# endif
+
+# ifdef __SANITIZE_ADDRESS__
+		/* Nothing may use the stack until it is acquired again */
+		ASAN_POISON_MEMORY_REGION(stack->pointer, stack->size);
+# endif
+
+		zend_fiber_stack_cache[zend_fiber_stack_cache_count++] = stack;
+		return;
+	}
+#endif
+
+	zend_fiber_stack_free(stack);
+}
+
 #ifdef ZEND_CHECK_STACK_LIMIT
 ZEND_API void* zend_fiber_stack_limit(zend_fiber_stack *stack)
 {
@@ -416,7 +489,7 @@ ZEND_API bool zend_fiber_switch_blocked(void)
 
 ZEND_API zend_result zend_fiber_init_context(zend_fiber_context *context, void *kind, zend_fiber_coroutine coroutine, size_t stack_size)
 {
-	context->stack = zend_fiber_stack_allocate(stack_size);
+	context->stack = zend_fiber_stack_acquire(stack_size);
 
 	if (UNEXPECTED(!context->stack)) {
 		return FAILURE;
@@ -469,7 +542,7 @@ ZEND_API void zend_fiber_destroy_context(zend_fiber_context *context)
 		context->cleanup(context);
 	}
 
-	zend_fiber_stack_free(context->stack);
+	zend_fiber_stack_release(context->stack);
 }
 
 ZEND_API void zend_fiber_switch_context(zend_fiber_transfer *transfer)
@@ -1134,10 +1207,20 @@ void zend_fiber_init(void)
 	EG(active_fiber) = NULL;
 
 	zend_fiber_switch_blocking = 0;
+#ifdef ZEND_FIBER_STACK_CACHE_SIZE
+	/* Not empty only if a bailout skipped zend_fiber_shutdown(), the entries are gone with the last request then */
+	zend_fiber_stack_cache_count = 0;
+#endif
 }
 
 void zend_fiber_shutdown(void)
 {
+#ifdef ZEND_FIBER_STACK_CACHE_SIZE
+	while (zend_fiber_stack_cache_count > 0) {
+		zend_fiber_stack_free(zend_fiber_stack_cache[--zend_fiber_stack_cache_count]);
+	}
+#endif
+
 #if defined(__SANITIZE_ADDRESS__) || defined(ZEND_FIBER_UCONTEXT)
 	efree(EG(main_fiber_context)->stack);
 #endif
