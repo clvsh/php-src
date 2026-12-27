@@ -117,6 +117,19 @@ $it1->seek(2);
 $it2->seek(7);
 echo state($it1), ' ', state($it2), "\n";
 
+echo "\nA lazy object is initialised even if the position turns out to be invalid:\n";
+foreach ([-1, 'x', 1] as $position) {
+    $lazy = (new ReflectionClass(Props::class))->newLazyGhost(function () { echo 'initialised, '; });
+    $it = @new ArrayIterator($lazy);
+    echo json_encode($position), ': ';
+    try {
+        $it->seek($position);
+        echo $it->key(), "\n";
+    } catch (OutOfBoundsException | TypeError $e) {
+        echo $e::class, "\n";
+    }
+}
+
 echo "\nLimitIterator:\n";
 $it = new ArrayIterator($list);
 foreach ([0, 4, 8, 4] as $offset) {
@@ -151,6 +164,11 @@ bool(true)
 
 Iterators over the same array are independent:
 [true,2,12] [true,7,17]
+
+A lazy object is initialised even if the position turns out to be invalid:
+-1: initialised, OutOfBoundsException
+"x": initialised, TypeError
+1: initialised, d
 
 LimitIterator:
 [10,11,12,13]

@@ -1707,6 +1707,7 @@ PHP_METHOD(ArrayIterator, seek)
 	zend_long opos, position;
 	zval *object = ZEND_THIS;
 	spl_array_object *intern = Z_SPLARRAY_P(object);
+	HashTable *aht = spl_array_get_hash_table(intern);
 	int result;
 
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "l", &position) == FAILURE) {
@@ -1717,7 +1718,8 @@ PHP_METHOD(ArrayIterator, seek)
 
 	if (position >= 0) { /* negative values are not supported */
 		spl_array_rewind(intern);
-		HashTable *aht = spl_array_get_hash_table(intern);
+		/* Converting the argument may have replaced the storage */
+		aht = spl_array_get_hash_table(intern);
 		result = SUCCESS;
 
 		if (HT_IS_WITHOUT_HOLES(aht) && !spl_array_is_object(intern)) {
